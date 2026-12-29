@@ -1972,3 +1972,19 @@ body[data-view=map] #space{opacity:calc(.48 * var(--sky-opacity))}
  #map-view #globe{top:45px;height:calc(100% - 65px)}
  #map-guide{font-size:10px}
 }
+
+/* Keep moving sky layers independent of the glass on dense displays. */
+@media (min-resolution: 1.5dppx), (-webkit-min-device-pixel-ratio: 1.5) {
+  :root:not(.red) body :is(.topbar,footer),
+  :root:not(.red) #core::before,
+  :root:not(.red) #stage .satellite::before {
+    -webkit-backdrop-filter:none;
+    backdrop-filter:none;
+    background-color:rgba(6,6,6,.36);
+  }
+}
+:root:not(.red) body.flying :is(.topbar,footer),
+:root:not(.red) body.flying #core::before {
+  -webkit-backdrop-filter:none;
+  backdrop-filter:none;
+}
