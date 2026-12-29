@@ -1988,3 +1988,6 @@ body[data-view=map] #space{opacity:calc(.48 * var(--sky-opacity))}
   -webkit-backdrop-filter:none;
   backdrop-filter:none;
 }
+
+#battery span{font-size:clamp(7px,8cqi,12px);letter-spacing:.06em}
+#battery.charging span{color:var(--bright);font-weight:550}

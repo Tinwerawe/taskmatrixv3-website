@@ -184,19 +184,33 @@ function dailyCounts(){
 const saver=$('#saver');
 // Fetch original PCM independently so the clock can start without audio downloads.
 const foley={}, pendingClips=new Map();
+const clipBytes={pulse:88200,ending:1211868,drag:1076040};
 function loadClip(name,count){
   if(foley[name]||pendingClips.has(name))return;
   pendingClips.set(name,true);
-  fetch(name+'.bin',{priority:'low'}).then(response=>{
-    if(!response.ok)throw Error('Audio unavailable');
-    return response.arrayBuffer();
-  }).then(buffer=>{
-    if(!buffer.byteLength||buffer.byteLength%(2*count))return;
-    const length=buffer.byteLength/(2*count);
-    foley[name]=Array.from({length:count},(_,i)=>new Int16Array(buffer,i*length*2,length));
-    if(name!=='drag'&&foley.pulse&&foley.ending)ringTimer.syncSound();
-  }).catch(()=>{}).finally(()=>pendingClips.delete(name));
+  async function download(){
+    for(let attempt=0;attempt<3;attempt++){
+      const controller=new AbortController();
+      const timeout=setTimeout(()=>controller.abort(),15000);
+      try{
+        const response=await fetch(name+'.bin',{signal:controller.signal,cache:attempt?'reload':'default'});
+        if(!response.ok)throw Error('Audio unavailable');
+        const buffer=await response.arrayBuffer();
+        if(buffer.byteLength!==clipBytes[name])throw Error('Incomplete audio');
+        const length=buffer.byteLength/(2*count);
+        foley[name]=Array.from({length:count},(_,i)=>new Int16Array(buffer,i*length*2,length));
+        if(name==='drag')ringTimer.resumeDrag();
+        else if(foley.pulse&&foley.ending)ringTimer.syncSound();
+        return;
+      }catch{
+        if(!navigator.onLine)return;
+      }finally{clearTimeout(timeout)}
+      if(attempt<2)await new Promise(resolve=>setTimeout(resolve,500*(attempt+1)));
+    }
+  }
+  download().finally(()=>pendingClips.delete(name));
 }
+window.addEventListener('online',warmAudio);
 function warmAudio(){
   loadClip('pulse',1);
   loadClip('ending',2);
@@ -246,6 +260,38 @@ function waterTap(ctx){
 }
 // A single soft E5. Short releases on retrigger prevent stacked clicks.
 let audioContext,voice;
+function getAudio(Context){
+  if(audioContext && audioContext.state!=='closed')return audioContext;
+  if(audioContext){
+    clockSound.stop();
+    voice=null;
+  }
+  const ctx=audioContext=new Context();
+  ctx.addEventListener('statechange',()=>{
+    if(ctx===audioContext&&ctx.state==='running')ringTimer.syncSound();
+  });
+  return ctx;
+}
+function unlockAudio(){
+  if(!state.prefs.sounds||document.hidden)return;
+  const Context=window.AudioContext||window.webkitAudioContext;
+  if(!Context)return;
+  try{
+    const ctx=getAudio(Context);
+    if(ctx.state!=='running')ctx.resume().catch(()=>{});
+  }catch{}
+}
+for(const type of ['pointerdown','touchend','keydown','click']){
+  document.addEventListener(type,unlockAudio,{capture:true,passive:true});
+}
+function restoreAudio(){
+  if(!document.hidden&&audioContext){
+    unlockAudio();
+    ringTimer.syncSound();
+  }
+}
+window.addEventListener('pageshow',restoreAudio);
+document.addEventListener('visibilitychange',restoreAudio);
 function hush(quietWater=true){
   if(quietWater)for(const source of splashes.keys())releaseSplash(source);
   if(!voice)return;
@@ -260,8 +306,8 @@ function cue(name){
   const Context=window.AudioContext||window.webkitAudioContext;
   if(!Context||!state.prefs.sounds||document.hidden)return;
   try{
-    const ctx=audioContext??=new Context();
-    if(ctx.state==='suspended')ctx.resume().catch(()=>{});
+    const ctx=getAudio(Context);
+    if(ctx.state!=='running')ctx.resume().catch(()=>{});
     hush(false);
     if(name==='water'){waterTap(ctx);return}
     const tone=ctx.createOscillator(),gain=ctx.createGain(),now=ctx.currentTime;
@@ -1673,7 +1719,7 @@ const clockSound=(()=>{
       if(!end||end<=Date.now())return;
       const Context=window.AudioContext||window.webkitAudioContext;
       if(!Context||(!audioContext&&!gesture))return;
-      const ctx=audioContext??=new Context();
+      const ctx=getAudio(Context);
       if(ctx.state!=='running'){
         if(gesture)ctx.resume().then(()=>{if(ctx.state==='running')ringTimer.syncSound()}).catch(()=>{});
         return;
@@ -1802,8 +1848,8 @@ const ringTimer=(()=>{
     if(!dragVoice){
       const Context=window.AudioContext||window.webkitAudioContext;
       if(!Context)return;
-      const ctx=audioContext??=new Context();
-      if(ctx.state==='suspended')ctx.resume().catch(()=>{});
+      const ctx=getAudio(Context);
+      if(ctx.state!=='running')ctx.resume().catch(()=>{});
       if(!dragClip){
         if(!foley.drag){loadClip("drag",2);return}
         const data=foley.drag.map(unpackClip);
@@ -1924,7 +1970,7 @@ const ringTimer=(()=>{
     if(mode==='move')dragSound(last);
     if(mode==='end')start();else paint(Date.now());
   }
-  return {paint,syncSound,handDrag,panelOpen:()=>panel.open};
+  return {paint,syncSound,handDrag,resumeDrag:()=>dragSound(sweep-1),panelOpen:()=>panel.open};
 })();
 
 const longDate=new Intl.DateTimeFormat('en-US',{weekday:'short',month:'short',day:'numeric',year:'numeric'});
@@ -2396,7 +2442,7 @@ const instrument=(()=>{
     if(!state.prefs.sounds){notify('Turn sound on to play chords');return}
     const Context=window.AudioContext||window.webkitAudioContext;
     if(!Context)return;
-    const ctx=audioContext??=new Context();
+    const ctx=getAudio(Context);
     if(ctx.state!=='running')ctx.resume().catch(()=>{});
     const t=ctx.currentTime,gain=ctx.createGain(),level=.115*Math.pow(state.prefs.volume/100,1.5);
     gain.gain.setValueAtTime(0,t);gain.gain.linearRampToValueAtTime(level,t+.012);
@@ -3327,23 +3373,37 @@ startClock();
     dial.classList.toggle('unavailable',!available);
     dial.querySelector('.reading').style.strokeDashoffset=100-clamp(percent,0,100);
   }
-  async function connectBattery(){
-    if(typeof navigator.getBattery!=='function')return;
-    try{
-      const battery=await navigator.getBattery();
-      const paint=()=>{
-        const {level,charging}=battery;
-        const ok=Number.isFinite(level)&&level>=0&&level<=1;
-        const pct=ok?Math.round(level*100):0;
-        gauge(batteryDial,ok?pct+'%':'--%',!ok?'N/A':charging?'CHG':level<=.2?'LOW':'',pct,ok);
-        batteryDial.classList.toggle('low-power',ok&&level<=.2&&!charging);
-        batteryDial.setAttribute('aria-label',ok?'Battery '+pct+'%'+(charging?', charging':''):'Battery unavailable');
-      };
-      battery.addEventListener('levelchange',paint);
-      battery.addEventListener('chargingchange',paint);
-      paint();
-    }catch{gauge(batteryDial,'--%','N/A',0,false)}
+  let battery,connecting=false;
+  function paintBattery(){
+    const level=battery?.level;
+    const ok=Number.isFinite(level)&&level>=0&&level<=1;
+    const pct=ok?Math.round(level*100):0;
+    const charging=ok&&battery.charging===true;
+    const low=ok&&!charging&&level<=.2;
+    const label=!ok?'N/A':charging?(level===1?'FULL':'CHARGING'):low?'LOW':'ON BAT';
+    gauge(batteryDial,ok?pct+'%':'--%',label,pct,ok);
+    batteryDial.classList.toggle('low-power',low);
+    batteryDial.classList.toggle('charging',charging);
+    const description=ok?'Battery '+pct+'%, '+(charging?(level===1?'fully charged':'charging'):'on battery power'):
+      'Battery unavailable. This browser did not provide a battery reading.';
+    batteryDial.setAttribute('aria-label',description);
+    batteryDial.title=description;
   }
+  async function connectBattery(){
+    if(document.hidden||connecting)return;
+    if(battery||typeof navigator.getBattery!=='function'){paintBattery();return}
+    connecting=true;
+    try{
+      battery=await navigator.getBattery();
+      battery.addEventListener('levelchange',paintBattery);
+      battery.addEventListener('chargingchange',paintBattery);
+    }catch{battery=null}
+    finally{connecting=false;paintBattery()}
+  }
+  window.addEventListener('pageshow',connectBattery);
+  window.addEventListener('focus',connectBattery);
+  document.addEventListener('visibilitychange',connectBattery);
+  setInterval(()=>{if(battery&&!document.hidden)paintBattery()},30000);
   connectBattery();
   const airInterval=20*60*1000;
   let airKey='',airVersion=0,airNext=0,airTimer,airBusy=false;
