@@ -45,7 +45,6 @@ glyphs.minus='<path d="M5 12h14"/>';glyphs.downMark='<path d="m6 9 6 6 6-6"/>';
 glyphs.recenter='<circle cx="12" cy="12" r="7.5"/><circle cx="12" cy="12" r="2"/><path d="M12 1v5m0 12v5M1 12h5m12 0h5"/>';
 glyphs.globe='<circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/>';
 glyphs.news='<path d="M4 4h16v16H4zM8 8h8M8 12h8M8 16h4"/>';
-glyphs.music='<path d="M8 17V6l12-3v11M8 10l12-3"/><ellipse cx="5" cy="17" rx="3" ry="2.5"/><ellipse cx="17" cy="14" rx="3" ry="2.5"/>';
 const choices=Object.keys(glyphs).slice(0,16);
 function icon(key){return `<svg viewBox="0 0 24 24" class="ico" aria-hidden="true">${glyphs[key] || glyphs.target}</svg>`}
 all('[data-icon]').forEach(el=>el.outerHTML=icon(el.dataset.icon));
@@ -138,10 +137,9 @@ function read(){
 function load(raw){
   const now=Date.now();
   const tasks=Array.isArray(raw?.tasks)?raw.tasks:samples.map(([name,durationMin,icon])=>({name,durationMin,icon}));
-  const prefs={galaxy:true,transparency:20,volume:45,moving:!motionPref.matches,speed:180,twentyfour:true,sounds:true,...raw?.prefs};
+  const prefs={galaxy:true,transparency:20,volume:45,moving:!motionPref.matches,twentyfour:true,sounds:true,...raw?.prefs};
   prefs.transparency=Number.isFinite(prefs.transparency)?clamp(Math.round(prefs.transparency),0,100):20;
   prefs.volume=Number.isFinite(prefs.volume)?clamp(Math.round(prefs.volume),1,100):45;
-  prefs.speed=[120,180,300].includes(Number(prefs.speed))?Number(prefs.speed):180;
   prefs.handDps=Number.isFinite(prefs.handDps)?clamp(prefs.handDps,50,200):100;
   delete prefs.daily;
   const schedules=Array.isArray(raw?.schedules)?raw.schedules.filter(p=>p?.id&&typeof p.name==='string'&&Array.isArray(p.days))
@@ -174,7 +172,7 @@ function load(raw){
   };
 }
 let state=load(read());
-let view='orbit',filter='today',page=0,selected=null,editing=null,editingPlan=null,chosen='target';
+let view='orbit',filter='today',selected=null,editing=null,editingPlan=null,chosen='target';
 const priority=(a,b)=>Number(b.pinned)-Number(a.pinned);
 const list=()=>state.tasks.filter(t=>!t.done).sort(priority);
 const current=()=>state.tasks.find(t=>t.id===selected);
@@ -195,7 +193,7 @@ function dailyCounts(){
 const saver=$('#saver');
 // Fetch original PCM independently so the clock can start without audio downloads.
 const foley={}, pendingClips=new Map();
-const clipBytes={pulse:88200,ending:1211868,drag:1076040};
+const clipBytes={countdown:529200,pulse:88200,ending:1211868,drag:1076040};
 function loadClip(name,count){
   if(foley[name]||pendingClips.has(name))return;
   pendingClips.set(name,true);
@@ -232,6 +230,7 @@ function loadClip(name,count){
 }
 window.addEventListener('online',warmAudio);
 function warmAudio(){
+  loadClip('countdown',2);
   loadClip('pulse',1);
   loadClip('ending',2);
   loadClip('drag',2);
@@ -242,49 +241,34 @@ function unpackClip(raw){
   for(let i=0;i<data.length;i++)data[i]=raw[i]/32768;
   return data;
 }
-const splashes=new Map();
-let orbitImpact;
-function releaseSplash(source){
-  const gain=splashes.get(source);
-  if(!gain)return;
-  splashes.delete(source);
-  const now=gain.context.currentTime;
-  gain.gain.setTargetAtTime(0,now,.008);
-  source.stop(now+.08);
+// Decode the original GarageBand files once, including on offline file:// launches.
+const uiClips=new Map(),uiVoices=new Map();
+function prepareUIClip(name,ctx){
+  if(uiClips.has(name))return uiClips.get(name);
+  const bytes=Uint8Array.from(atob($('#ui-'+name).textContent),ch=>ch.charCodeAt(0));
+  const pending=ctx.decodeAudioData(bytes.buffer).then(buffer=>{
+    // Skip the silent lead-in without changing pitch or cutting the reverb tail.
+    const left=buffer.getChannelData(0),right=buffer.getChannelData(buffer.numberOfChannels-1);
+    let i=0;
+    while(i<left.length&&Math.max(Math.abs(left[i]),Math.abs(right[i]))<.002)i++;
+    return {buffer,offset:Math.max(0,i/buffer.sampleRate-.008)};
+  }).catch(()=>{uiClips.delete(name);return null});
+  uiClips.set(name,pending);
+  return pending;
 }
-function waterTap(ctx){
-  if(!orbitImpact){
-    // One damped impact, with a falling low resonance and a softer glass overtone.
-    const rate=32000;
-    orbitImpact=ctx.createBuffer(1,rate,rate);
-    const data=orbitImpact.getChannelData(0);
-    for(let i=0;i<rate;i++){
-      const t=i/rate;
-      const phase=2*Math.PI*(78*t+3.4*(1-Math.exp(-t/.044)));
-      const envelope=(1-Math.exp(-t/.012))**2*Math.min(1,(1-t)/.09)**2;
-      const body=.54*Math.sin(phase)*Math.exp(-t*5.5);
-      const rim=.26*Math.sin(phase*2.03)*Math.exp(-t*8)+.095*Math.sin(phase*3.16)*Math.exp(-t*12);
-      const echo=Math.max(0,t-.074);
-      const reflection=.12*Math.sin(2*Math.PI*169*echo)*(1-Math.exp(-echo/.025))*Math.exp(-echo*6);
-      data[i]=envelope*(body+rim+reflection);
-    }
+try{
+  const Decoder=window.OfflineAudioContext||window.webkitOfflineAudioContext;
+  if(Decoder){
+    const decoder=new Decoder(2,1,44100);
+    for(const name of ['click','task-zoom'])prepareUIClip(name,decoder);
   }
-  if(splashes.size>=3)releaseSplash(splashes.keys().next().value);
-  const source=ctx.createBufferSource(),gain=ctx.createGain();
-  source.buffer=orbitImpact;
-  gain.gain.value=.56*Math.pow(state.prefs.volume/100,1.5)/Math.sqrt(1+splashes.size);
-  source.connect(gain).connect(ctx.destination);
-  splashes.set(source,gain);
-  source.onended=()=>{splashes.delete(source);source.disconnect();gain.disconnect()};
-  source.start();
-}
-// A single soft E5. Short releases on retrigger prevent stacked clicks.
-let audioContext,voice;
+}catch{/* Fall back to decoding in the playback context on first use. */}
+let audioContext;
 function getAudio(Context){
   if(audioContext && audioContext.state!=='closed')return audioContext;
   if(audioContext){
     clockSound.stop();
-    voice=null;
+    uiVoices.clear();
   }
   const ctx=audioContext=new Context();
   ctx.addEventListener('statechange',()=>{
@@ -312,37 +296,40 @@ function restoreAudio(){
 }
 window.addEventListener('pageshow',restoreAudio);
 document.addEventListener('visibilitychange',restoreAudio);
-function hush(quietWater=true){
-  if(quietWater)for(const source of splashes.keys())releaseSplash(source);
-  if(!voice)return;
-  const {gain,tone}=voice,now=audioContext.currentTime;
-  if(gain.gain.cancelAndHoldAtTime)gain.gain.cancelAndHoldAtTime(now);
-  else gain.gain.cancelScheduledValues(now);
+function fadeUI(name){
+  const previous=uiVoices.get(name);
+  if(!previous)return;
+  uiVoices.delete(name);
+  const {source,gain}=previous,now=gain.context.currentTime;
   gain.gain.setTargetAtTime(0,now,.006);
-  tone.stop(now+.04);
-  voice=null;
+  source.stop(now+.05);
 }
-function cue(name){
+let soundGeneration=0;
+function hush(){
+  soundGeneration++;
+  for(const name of uiVoices.keys())fadeUI(name);
+}
+async function cue(name='click'){
   const Context=window.AudioContext||window.webkitAudioContext;
   if(!Context||!state.prefs.sounds||document.hidden)return;
+  const generation=soundGeneration;
   try{
     const ctx=getAudio(Context);
     if(ctx.state!=='running')ctx.resume().catch(()=>{});
-    hush(false);
-    if(name==='water'){waterTap(ctx);return}
-    const tone=ctx.createOscillator(),gain=ctx.createGain(),now=ctx.currentTime;
-    const length={tap:.115,open:.16,close:.125,start:.23,complete:.42}[name]||.16;
-    const level=(name==='tap'?.08:.13)*Math.pow(state.prefs.volume/100,1.5);
-    tone.type='sine';
-    tone.frequency.value=659.255;
-    gain.gain.setValueAtTime(0,now);
-    gain.gain.linearRampToValueAtTime(level,now+.009);
-    gain.gain.exponentialRampToValueAtTime(.00001,now+length);
-    tone.connect(gain).connect(ctx.destination);
-    voice={gain,tone};
-    tone.onended=()=>{tone.disconnect();gain.disconnect();if(voice?.tone===tone)voice=null};
-    tone.start(now);tone.stop(now+length+.01);
-  }catch{/* Audio is optional on devices without an available audio output. */}
+    const clip=await prepareUIClip(name,ctx);
+    if(!clip||generation!==soundGeneration||document.hidden||!state.prefs.sounds||ctx!==audioContext)return;
+    fadeUI(name);
+    const source=ctx.createBufferSource(),gain=ctx.createGain();
+    source.buffer=clip.buffer;
+    gain.gain.value=Math.pow(state.prefs.volume/100,1.5)*(name==='click' ? .1 : 1);
+    source.connect(gain).connect(ctx.destination);
+    uiVoices.set(name,{source,gain});
+    source.onended=()=>{
+      if(uiVoices.get(name)?.source===source)uiVoices.delete(name);
+      source.disconnect();gain.disconnect();
+    };
+    source.start(ctx.currentTime,clip.offset);
+  }catch{/* Sound is optional when audio output is unavailable. */}
 }
 document.addEventListener('visibilitychange',()=>{if(document.hidden)hush()});
 
@@ -517,7 +504,6 @@ document.addEventListener('visibilitychange',()=>{if(document.hidden)hush()});
   }
   button.addEventListener('click',event=>{
     if(starting||flight||saver.open)return;
-    cue('water');
     if(!ctx||motionPref.matches||!state.prefs.moving){
       button.animate([{opacity:.3},{opacity:0}],{duration:250});return;
     }
@@ -545,15 +531,12 @@ document.addEventListener('visibilitychange',()=>{if(document.hidden)hush()});
 })();
 
 // The original event path survives buttons being redrawn as part of the action.
-// Timer, completion and mute controls already have their own feedback.
+// Sound toggles handle unmuting themselves.
 document.addEventListener('click',event=>{
   const control=event.composedPath().find(e=>e instanceof Element&&e.matches('button,a[href],input[type="checkbox"]'));
-  if(!control||control.matches('#timer-stop,#break-cancel,#water,.match:not([data-live]),.tick,#start,#zen-start,#finish,#zen-done,#sound,#sounds'))return;
-  if(control.matches('[data-close],#remove,[data-symbol="trash"],#minus'))cue('close');
-  else if(control.matches('#quick,.node,.item,a,[data-open],#add-task,#edit,#focus,#enter-focus,#save-task,#preview,[data-symbol="edit"]'))cue('open');
-  else cue('tap');
+  if(control&&!control.matches('#sound,#sounds'))cue();
 });
-document.addEventListener('change',event=>{if(event.target.matches('select,input[type="time"]'))cue('tap')});
+document.addEventListener('change',event=>{if(event.target.matches('select,input[type="time"]'))cue()});
 function save(){
   // Never overwrite unreadable user data with the starter tasks.
   if(!storageReadable)return;
@@ -627,13 +610,12 @@ function updateSchedule(now){
 }
 function announceFinished(tasks,restoreTime=0){
   if(!tasks.length)return;
-  cue('complete');
+  if(!restoreTime)cue();
   if($('dialog[open]:not(.returning)'))return;
   const one=tasks.length===1?tasks[0]:null;
   notify(one?one.name+' complete':tasks.length+' tasks complete',one?()=>{
     if(byId(one.id)!==one||!one.done)return;
     one.done=false;one.remainingMs=restoreTime||duration(one);
-    page=Math.floor(list().indexOf(one)/capacity);
     commit(true);
   }:null);
 }
@@ -671,7 +653,7 @@ function settle(now){
 function commit(structure=false){
   save();
   if(saver.open||document.hidden){dirty=true;return}
-  if(structure){reconcileDialogs();buildNodes()}
+  if(structure){reconcileDialogs()}
   if(view==='tasks')renderList();
   refresh();
   scheduleTick();
@@ -681,7 +663,7 @@ function startTimer(t){
   const now=Date.now();
   if(!t.remainingMs)reset(t,now);
   t.startedAt=now;t.endAt=now+t.remainingMs;t.running=true;
-  cue('start');commit();
+  commit();
 }
 function complete(t){
   if(!t||t.done)return;
@@ -794,19 +776,13 @@ function paintProgress(done,count){
   put($('#percent'),Math.round(pct)+'%');
 }
 
-// Sample the circle once per layout. Only translations reach the compositor.
-// The task label stays upright and the clock and gauges never rotate.
-const nodes=$('#nodes'),wheel=$('#wheel');
-let records=[],capacity=8,radius=0,phase=0,period=180000,turning=false;
 const compactOrbit=matchMedia('(orientation: portrait), (max-width: 800px), (max-width: 960px) and (max-height: 540px), (pointer: coarse) and (max-height: 540px)');
 compactOrbit.addEventListener('change',drawOrbit);
 function drawOrbit(){
-  const area=view==='music'?$('#music-view'):stage;
-  const w=area.clientWidth,h=area.clientHeight;
+  const w=stage.clientWidth,h=stage.clientHeight;
   if(!w||!h)return;
   const compact=compactOrbit.matches||w<=800;
-  const pages=!$('#pager').hidden;
-  const space=h-(pages&&compact?32:0);
+  const space=h;
   const mini=space<320;
   const size=Math.round(clamp(Math.min(w*(compact?.104:.046),space*.087),mini?28:36,62));
   const label=mini?size:Math.round(clamp(w*.18,66,Math.min(104,space*.21)));
@@ -820,148 +796,21 @@ function drawOrbit(){
   const roomY=space/2-half-(mini?6:25);
   const r=Math.floor(Math.min(roomX,roomY));
   const diameter=2*Math.floor((r-half-clearance)/1.06);
-  // Match the progress ring's outer diameter to the edge in the 500-unit SVG.
-  if(area!==stage){
-    area.style.setProperty('--wheel-size',diameter*1.06*500/462+'px');
-    return;
-  }
   const satellite=Math.round(Math.max(58,diameter*.424));
   const cy=space/2;
   const sx=Math.round((w/2+r+half+sideGap-margin)/2);
   stage.classList.toggle('mini',mini);
   stage.classList.toggle('compact',compact);
   stage.style.cssText='--cy:'+cy+'px;--size:'+size+'px;--diameter:'+diameter+'px;--label:'+Math.min(label,Math.floor(r*.61))+'px;--sat-line:'+(100/satellite)+';--task-line:'+(400/diameter)+';--sat:'+satellite+'px;--sat-x:'+sx+'px;--sat-y:'+cy+'px';
-  if(radius!==r){radius=r;layoutTurns()}
 }
-function capturePhase(){
-  const first=records[0]?.turn;
-  if(first)phase=(first.currentTime||0)%period/period;
-}
-function layoutTurns(){
-  capturePhase();
-  period=clamp(Number(state.prefs.speed)||180,120,300)*1000;
-  const n=records.length;
-  records.forEach((record,i)=>{
-    record.turn?.cancel();
-    const angle=360*(i+.5)/n;
-    const pose=a=>{
-      const rad=(a%360)*Math.PI/180;
-      return {transform:'translate3d('+(radius*Math.sin(rad)).toFixed(5)+'px,'+(-radius*Math.cos(rad)).toFixed(5)+'px,0)'};
-    };
-    const path=(from,to,steps)=>Array.from({length:steps+1},(_,i)=>pose(from+(to-from)*i/steps));
-    const turn=record.btn.animate(path(angle,angle+360,180),{duration:period,iterations:Infinity,easing:'linear'});
-    turn.currentTime=phase*period;
-    if(!turning)turn.pause();
-    record.turn=turn;
-    // Redistribute surviving markers along the circle instead of jumping
-    // directly across the dial when a task enters or leaves.
-    if(record.fromAngle!=null&&!motionPref.matches&&view==='orbit'&&!saver.open){
-      const delta=((record.fromAngle-angle+540)%360)-180;
-      const start=angle+phase*360;
-      if(Math.abs(delta)>.001)record.btn.animate(path(start+delta,start+(turning?360*460/period:0),48),
-        {duration:460,easing:'cubic-bezier(.22,.7,.25,1)'});
-      record.fromAngle=null;
-    }
-  });
-}
-let pressedNode=null;
 function syncMotion(){
   const active=!starting&&!flight&&view==='orbit'&&!document.hidden&&!$('dialog[open]');
   if(active)syncSeconds(Date.now());else lastSecond=null;
   const space=$('#space');
   space.hidden=!state.prefs.galaxy;
   space.classList.toggle('drift',active&&state.prefs.moving&&state.prefs.galaxy&&state.prefs.transparency<100);
-  const run=active&&pressedNode===null&&state.prefs.moving&&!nodes.matches(':has(:focus-visible)');
-  wheel.classList.toggle('moving',run);
-  if(turning!==run){
-    turning=run;
-    for(const {turn} of records)if(turn)run?turn.play():turn.pause();
-  }
-  if(period!==Number(state.prefs.speed)*1000)layoutTurns();
 }
-for(const event of ['focusin','focusout'])nodes.addEventListener(event,syncMotion);
-nodes.addEventListener('pointerdown',event=>{
-  const target=event.target.closest('.node');
-  if(!target||!event.isPrimary||event.button!==0)return;
-  // Keep the click on the task even when its label or edge moves under the pointer.
-  target.setPointerCapture(event.pointerId);
-  pressedNode=event.pointerId;
-  syncMotion();
-});
-function releaseNode(e){
-  if(pressedNode===null||e.pointerId!=null&&pressedNode!==e.pointerId)return;
-  pressedNode=null;
-  syncMotion();
-}
-for(const event of ['pointerup','pointercancel','lostpointercapture','blur'])window.addEventListener(event,releaseNode,true);
-// Schedule previews are read-only until due and never enter the timer or count model.
-const orbitEntries=()=>list().concat(pendingToday());
-function buildNodes(){
-  const open=orbitEntries(),pages=Math.max(1,Math.ceil(open.length/capacity));
-  page=clamp(page,0,pages-1);
-  $('#pager').hidden=pages<2;
-  put($('#page-label'),(page+1)+' / '+pages);
-  const shown=open.slice(page*capacity,(page+1)*capacity);
-  if(shown.length===records.length&&shown.every((t,i)=>t===records[i].t&&records[i].signature===JSON.stringify([t.name,t.icon,t.pinned]))){
-    drawOrbit();paintNodes();syncMotion();return;
-  }
-  capturePhase();
-  const oldAngles=new Map(records.map((r,i)=>[r.t.id,360*(i+.5)/records.length]));
-  for(const r of records)r.turn?.cancel();
-  wheel.replaceChildren();
-  records=shown.map(t=>{
-    const upcoming=state.schedules.includes(t);
-    const btn=button('node',null,null,e=>upcoming?edit(undefined,t):openDetails(t,e.currentTarget));
-    btn.setAttribute('aria-haspopup','dialog');
-    btn.dataset.tip=t.name+' · '+t.durationMin+' min';
-    btn.innerHTML=`<span class="face">
-      <span class="symbol">${icon(t.icon)}</span>
-      <svg viewBox="0 0 200 200" class="dial-ring" aria-hidden="true"><circle cx="100" cy="100" r="96"/><circle class="arc" cx="100" cy="100" r="96" pathLength="1"/></svg>
-      ${t.pinned?'<span class="pin">'+icon('pin')+'</span>':''}
-    </span><span class="node-label"><b></b><small></small></span>`;
-    put(btn.querySelector('b'),t.name);
-    wheel.append(btn);
-    return {t,btn,upcoming,fromAngle:oldAngles.get(t.id),signature:JSON.stringify([t.name,t.icon,t.pinned]),arc:btn.querySelector('.arc'),val:btn.querySelector('small')};
-  });
-  drawOrbit();
-  if(records.length&&!records[0].turn)layoutTurns();
-  paintNodes();syncMotion();
-}
-function paintNodes(){
-  records.forEach(({t,btn,arc,val,upcoming})=>{
-    if(upcoming){
-      const time=localTime(t.at);
-      if(btn.dataset.time!==time){
-        btn.dataset.status='upcoming';
-        btn.dataset.time=time;
-        btn.dataset.tip=t.name+' · Scheduled today at '+time;
-        btn.setAttribute('aria-label',btn.dataset.tip+', edit schedule');
-        arc.ownerSVGElement.style.display='none';
-        put(val,time);
-      }
-      return;
-    }
-    const st=status(t),live=st==='running'||st==='paused';
-    if(btn.dataset.status!==st||btn.dataset.minutes!==String(t.durationMin)){
-      btn.dataset.status=st;
-      btn.dataset.minutes=t.durationMin;
-      btn.dataset.tip=t.name+' · '+t.durationMin+' min';
-      btn.setAttribute('aria-label',t.name+', '+st+', '+t.durationMin+(t.durationMin===1?' minute':' minutes'));
-      arc.ownerSVGElement.style.display=live?'block':'none';
-    }
-    if(live)arc.style.strokeDashoffset=1-remaining(t)/duration(t);
-    put(val,live?format(remaining(t)):t.durationMin+' min');
-  });
-}
-function changePage(step){
-  const pages=Math.max(1,Math.ceil(orbitEntries().length/capacity));
-  page=(page+step+pages)%pages;buildNodes();
-}
-$('#prev').onclick=()=>changePage(-1);
-$('#next').onclick=()=>changePage(1);
 
-
-// List controls share the same task objects as the orbit.
 let rows=[];
 function renderList(){
   const q=$('#search').value.toLowerCase().trim(),sort=$('#sort').value;
@@ -1031,7 +880,6 @@ function changeFilter(value){
 all('[data-filter]').forEach(b=>b.onclick=()=>changeFilter(b.dataset.filter));
 $('#search').oninput=$('#sort').onchange=()=>{renderList();paintRows()};
 function show(d){
-  if(view==='music')instrument.stop();
   if(!d.open)d.showModal();
   syncMotion();
 }
@@ -1046,7 +894,7 @@ all('dialog').forEach(d=>{
 all('[data-close]').forEach(b=>b.onclick=()=>dismiss(b.closest('dialog')));
 function closeAll(){all('dialog[open]').reverse().forEach(d=>dismiss(d))}
 const detail=$('#detail');
-const scene=$('#scene'),tasksTab=$('nav [data-view="tasks"]'),orbit=$('#orbit-view'),sheet=$('#tasks-view');
+const scene=$('#scene'),taskOrb=$('#task-orb'),taskPreview=$('#task-preview'),orbit=$('#orbit-view'),sheet=$('#tasks-view');
 let flight=null,taskFocus,navFocus;
 const trip=700,expo='cubic-bezier(.16,1,.3,1)';
 function centerOf(node){
@@ -1116,7 +964,7 @@ function fly(kind,forward,focus,target){
     const b=bounds(node);return b.bottom>0&&b.top<innerHeight;
   }).slice(0,12);
   const chrome=[$('.topbar'),$('footer')];
-  for(const n of [base,incoming,...chrome,$('#progress'),$('#nodes'),$('#battery'),$('#air')])bounds(n);
+  for(const n of [base,incoming,...chrome,$('#progress'),taskOrb,$('#air')])bounds(n);
   if(target?.isConnected&&bounds(target).width){
     const b=bounds(target);
     f.flash=el('div',target.matches('.face')?'camera-lock round':'camera-lock');
@@ -1132,11 +980,11 @@ function fly(kind,forward,focus,target){
     {transform:dive(2.15),opacity:0}
   ],true);
   if(!orbit.hidden){
-    for(const [node,side] of [[$('#battery'),-1],[$('#air'),1]]){
+    for(const [node,side] of [[taskOrb,-1],[$('#air'),1]]){
       animate(node,[{transform:'translate3d(0,0,0) scale(1)',offset:.09,easing:'cubic-bezier(.48,0,.72,.52)'},
         {transform:'translate3d('+side*innerWidth*.54+'px,0,0) scale(1.52)',offset:.51}]);
     }
-    for(const [node,scale] of [[$('#progress'),1.42],[$('#nodes'),1.18]]){
+    for(const [node,scale] of [[$('#progress'),1.42]]){
       animate(node,[{transform:'scale(1)',offset:.09,easing:'cubic-bezier(.52,0,.7,.44)'},{transform:'scale('+scale+')',offset:.52}],true);
     }
   }
@@ -1208,7 +1056,7 @@ function zoomTask(forward,focus){
 function dismiss(d){
   if(!d.open)return;
   if(d!==detail){d.close();return}
-  const source=view==='orbit'?records.find(r=>r.t.id===selected)?.btn:
+  const source=view==='orbit'?taskOrb:
     rows.find(r=>r.t.id===selected)?.badge.closest('button');
   const focus=source?.isConnected&&source.offsetWidth&&!flight?centerOf(source):taskFocus;
   zoomTask(false,focus);
@@ -1406,9 +1254,7 @@ $('#task-form').onsubmit=e=>{
   if(t&&!t.done){
     Object.assign(t,fields);
     if(!editingPlan||status(t)==='ready')setMinutes(t,durationMin);
-    page=Math.floor(list().indexOf(t)/capacity);
   }
-  if(!t&&plan&&pendingToday(now).includes(plan))page=Math.floor(orbitEntries().indexOf(plan)/capacity);
   $('#editor').close();
   if(!editing&&!editingPlan||!t||filter==='schedule'&&!plan){
     $('#search').value='';$('#sort').value='default';
@@ -1439,7 +1285,6 @@ $('#remove').onclick=()=>{
   notify(t.scheduleId?'Skipped for today':'Task removed',()=>{
     if(!byId(t.id)&&(!t.scheduleId||!occurrence(t.scheduleId))){
       state.tasks.splice(index,0,t);
-      page=Math.floor(list().indexOf(t)/capacity);
       commit(true);
     }
   });
@@ -1578,17 +1423,16 @@ function settings(){
   tool($('#sound'),p.sounds?'speaker':'mute',p.sounds?'Sound on':'Sound off');
   $('#sound').setAttribute('aria-pressed',p.sounds);
   $('#sound').dataset.tip=p.sounds?'Mute sound effects':'Enable sound effects';
-  if(!p.sounds){hush();instrument.stop()}
+  if(!p.sounds)hush();
   ringTimer.syncSound();
   $('#volume').value=p.volume;
   $('#volume').disabled=!p.sounds;
   put($('#level'),p.sounds?p.volume+'%':'Muted');
-  $('#speed').value=String(p.speed);$('#speed').disabled=!p.moving;
   syncMotion();
 }
 function change(k,v){
   state.prefs[k]=v;settings();commit();
-  if(k==='sounds'&&v){cue('open');ringTimer.syncSound(true)}
+  if(k==='sounds'&&v){cue();ringTimer.syncSound(true)}
 }
 for(const button of all('.hand-position button'))button.onclick=()=>change('handSide',button.dataset.side);
 $('#scan-hands').onchange=e=>{state.prefs.scanHands=e.target.checked;save()};
@@ -1600,12 +1444,11 @@ $('#hand-dps').onchange=()=>save();
 $('#volume').oninput=e=>put($('#level'),e.target.value+'%');
 $('#volume').onchange=e=>{
   state.prefs.volume=e.target.valueAsNumber;
-  save();ringTimer.syncSound();cue('tap');
+  save();ringTimer.syncSound();cue();
 };
 $('#sound').onclick=()=>change('sounds',!state.prefs.sounds);
 $('[data-open="settings"]').onclick=()=>show($('#settings'));
 for(const id of ['galaxy','moving','twentyfour','sounds'])$('#'+id).onchange=e=>change(id,e.target.checked);
-$('#speed').onchange=e=>change('speed',Number(e.target.value));
 motionPref.addEventListener('change',()=>change('moving',!motionPref.matches));
 // Browser fullscreen and the compact orbit are independent. The browser may
 // leave fullscreen through Escape, a system gesture or a change of tab.
@@ -1649,11 +1492,155 @@ function expand(on){
   drawOrbit();
 }
 $('#expand').onclick=()=>expand(!document.body.classList.contains('expanded'));
+const previewList=$('#preview-list'),previewOpen=$('#preview-open'),gestureHint=$('#preview-gesture');
+let previewKey,previewFlight,spreadStart,enteringPreview=false;
+let previewTarget='tasks',mapReturn='orbit',releaseMapGrip=false;
+const mapTab=$('nav [data-view="map"]'),mapPreview=$('#map-preview');
+const previewMotion=()=>state.prefs.moving&&!motionPref.matches&&!!taskPreview.animate;
+function paintPreview(done,total){
+  const upcoming=pendingToday(),count=total-done+upcoming.length;
+  put(taskOrb.querySelector('b'),String(count));
+  taskOrb.querySelector('.reading').style.strokeDashoffset=total?100-100*done/total:100;
+  if(!taskPreview.open||previewTarget!=='tasks')return;
+  const items=[...list().map(t=>[t.name,t.running?'Running':t.durationMin+' min']),
+    ...upcoming.map(p=>[p.name,localTime(p.at)])];
+  if(!items.length)items.push([done?'All tasks complete':'No tasks today','']);
+  const key=JSON.stringify(items);
+  if(key===previewKey)return;
+  previewKey=key;
+  previewList.replaceChildren(...items.map(([name,time])=>{
+    const row=el('li');
+    row.append(el('span','',name),el('small','',time));
+    return row;
+  }));
+}
+function resetSpread(){
+  spreadStart=null;
+  taskPreview.style.removeProperty('--spread');
+}
+function previewStatus(ready){
+  if(gestureHint.classList.contains('waiting')===!ready)return;
+  gestureHint.classList.toggle('waiting',!ready);
+  put(gestureHint.querySelector('span'),ready?'Pinch with both hands, then spread apart':'Show both open hands');
+}
+const taskHands=$('#task-hands');
+function previewInput(){
+  taskHands.width=0;
+  previewStatus(false);
+  resetSpread();
+  previewOpen.hidden=!$('#hand-bar').hidden;
+  gestureHint.hidden=!previewOpen.hidden;
+  taskPreview.classList.toggle('tracking',previewOpen.hidden&&previewMotion());
+}
+new MutationObserver(previewInput).observe($('#hand-bar'),{attributes:true,attributeFilter:['hidden']});
+taskOrb.onclick=()=>showPreview('tasks');
+mapTab.onclick=event=>{
+  event.preventDefault();
+  showPreview('map');
+};
+$('#map-back').onclick=()=>{location.hash=mapReturn};
+function showPreview(target){
+  if(taskPreview.open||view==='map')return;
+  previewTarget=target;
+  const map=target==='map';
+  taskPreview.classList.remove('opening');
+  taskPreview.classList.toggle('map-entry',map);
+  mapPreview.hidden=!map;
+  previewList.hidden=map;
+  put($('#preview-title'),map?'World map':'Today’s tasks');
+  put(previewOpen,map?'Open map':'Open today’s tasks');
+  taskPreview.querySelector('[data-close]').setAttribute('aria-label',map?'Close map preview':'Close task preview');
+  previewInput();
+  show(taskPreview);
+  if(map)earth.preview();
+  else{
+    const {done,total}=dailyCounts();
+    paintPreview(done,total);
+    previewList.scrollTop=0;
+  }
+  if(!previewMotion())return;
+  const a=(map?mapTab:taskOrb).getBoundingClientRect(),b=taskPreview.getBoundingClientRect();
+  const x=a.left+a.width/2-b.left-b.width/2,y=a.top+a.height/2-b.top-b.height/2;
+  previewFlight=taskPreview.animate([{transform:'translate('+x+'px,'+y+'px) scale(.22)',opacity:0},
+    {transform:'none',opacity:1}],{duration:460,easing:expo});
+};
+taskPreview.addEventListener('close',()=>{
+  if(taskPreview.open)return;
+  taskPreview.classList.remove('opening');
+  previewFlight?.cancel();previewFlight=null;
+  resetSpread();
+});
+// A single non-interactive layer masks the route change while the two panes part.
+let taskDoor=null;
+function revealView(destination){
+  taskDoor=el('div','task-door');
+  const layer=taskDoor;
+  layer.setAttribute('aria-hidden','true');
+  document.body.append(layer);
+  for(const side of [-1,1]){
+    const pane=el('div');
+    layer.append(pane);
+    pane.animate([
+      {transform:'translateX(0)',opacity:1},
+      {transform:'translateX('+side*102+'%)',opacity:0}
+    ],{duration:590,easing:'cubic-bezier(.55,0,.18,1)',fill:'forwards'});
+  }
+  const arrival=destination.animate([
+    {opacity:.2,transform:'scale(.84)'},
+    {opacity:1,transform:'none'}
+  ],{duration:640,easing:'cubic-bezier(.22,.65,.2,1)'});
+  arrival.onfinish=arrival.oncancel=()=>{
+    layer.remove();
+    if(taskDoor===layer)taskDoor=null;
+  };
+}
+function enterPreview(){
+  if(!taskPreview.open||enteringPreview)return;
+  enteringPreview=true;
+  const finish=()=>{
+    if(!taskPreview.open){enteringPreview=false;return}
+    if(previewTarget==='tasks'){
+      $('#search').value='';
+      changeFilter('today');
+    }
+    location.hash=previewTarget;
+  };
+  if(!previewMotion()){finish();return}
+  const start=getComputedStyle(taskPreview).transform;
+  previewFlight?.cancel();
+  taskPreview.classList.add('opening');
+  previewFlight=taskPreview.animate([{transform:start,opacity:1},{transform:'scale(1.28)',opacity:1}],
+    {duration:205,easing:'cubic-bezier(.32,0,.68,1)',fill:'forwards'});
+  previewFlight.onfinish=finish;
+  previewFlight.oncancel=()=>{if(location.hash!=='#'+previewTarget)enteringPreview=false};
+}
+previewOpen.onclick=enterPreview;
+function previewZoomPair(hands,aspect){
+  if(enteringPreview)return true;
+  previewStatus(hands.length>=2);
+  if(hands.length<2){resetSpread();return false}
+  const distance=(a,b)=>Math.hypot((a.x-b.x)*aspect,a.y-b.y);
+  const pinched=h=>distance(h[4],h[8])<Math.max(.025,distance(h[5],h[17]),distance(h[0],h[9])*.78)*(spreadStart==null?.42:.58);
+  if(!hands.every(pinched)){resetSpread();return true}
+  const span=distance(hands[0][9],hands[1][9]);
+  if(spreadStart==null)spreadStart=span;
+  const progress=clamp((span-spreadStart)/clamp(spreadStart*.35,.075,.16),0,1);
+  taskPreview.style.setProperty('--spread',progress);
+  if(progress>=1){cue('task-zoom');enterPreview()}
+  return true;
+}
 function route(event){
-  const next=location.hash==='#map'?'map':location.hash==='#news'?'news':location.hash==='#music'?'music':location.hash==='#tasks'?'tasks':'orbit';
+  const next=location.hash==='#map'?'map':location.hash==='#news'?'news':location.hash==='#tasks'?'tasks':'orbit';
+  if(next==='orbit'&&location.hash&&location.hash!=='#orbit')location.replace('#orbit');
   if(event&&next===view)return;
-  if(view==='music')instrument.stop();
   finishCamera();
+  if(taskPreview.open)taskPreview.close();
+  sheet.hidden=next!=='tasks';
+  taskDoor?.remove();
+  const reveal=enteringPreview&&next===previewTarget&&previewMotion();
+  releaseMapGrip=enteringPreview&&next==='map'&&!$('#hand-bar').hidden;
+  if(next==='map'&&view!=='map')mapReturn=view;
+  enteringPreview=false;
   view=next;
   newsFeed.sync();
   document.body.dataset.view=view;
@@ -1664,8 +1651,10 @@ function route(event){
   });
   expand(false);
   earth.sync();
+  if(reveal)revealView($('#'+next+'-view'));
+  if(next==='map')$('#globe').focus({preventScroll:true});
   if(view==='tasks'){renderList();sheet.scrollTop=0}
-  if(view==='orbit')buildNodes();
+  if(view==='orbit')drawOrbit();
   refresh();syncMotion();scheduleTick();
   window.scrollTo(0,0);
 }
@@ -1683,26 +1672,32 @@ document.addEventListener('keydown',e=>{
     const on=!document.documentElement.classList.contains('red');
     setRed(on);
     try{sessionStorage.setItem('orbit.red',on?'on':'off')}catch{}
-    cue(on?'open':'close');
+    cue(on?'red-on':'click');
     return;
   }
-  if(flight&&e.key!=='Escape'&&!['1','2','3','4'].includes(e.key)){e.preventDefault();return}
+  if(flight&&e.key!=='Escape'&&!['1','2','4','5'].includes(e.key)){e.preventDefault();return}
   if(e.target.matches('input,textarea,select')){
     if(e.key==='Escape'&&!$('dialog[open]'))e.target.blur();
     return;
   }
   if($('dialog[open]'))return;
   const k=e.key.toLowerCase();
+  if(view==='map'){
+    if(k==='escape')location.hash=mapReturn;
+    return;
+  }
+  if(k==='5'){showPreview('map');return}
   if(k==='escape'){if(view!=='orbit')location.hash='orbit';else expand(false)}
   if(k==='n'){e.preventDefault();edit(null)}
   if(k==='f')focusTask();
   if(k==='q'){e.preventDefault();openQuick()}
-  if(['1','2','3','4','5'].includes(k))location.hash=['orbit','tasks','music','news','map'][Number(k)-1];
+  const destination={1:'orbit',2:'tasks',4:'news'}[k];
+  if(destination)location.hash=destination;
 });
 // Reuse the app's audio context, but keep the escapement and alarm independent
 // of the short UI voice. Schedule both against the audio clock, not page paints.
 const clockSound=(()=>{
-  let samples,output,ticks,bell,scheduled=0;
+  let samples,output,ticks,countdown,bell,scheduled=0;
   function render(ctx){
     // GarageBand exports, trimmed at their quiet edges. Keep the ending stereo.
     function clip(channels,level){
@@ -1714,14 +1709,14 @@ const clockSound=(()=>{
       });
       return buf;
     }
-    return {loop:clip(foley.pulse,.32),alarm:clip(foley.ending,.75)};
+    return {loop:clip(foley.pulse,.32),countdown:clip(foley.countdown,.85),alarm:clip(foley.ending,.75)};
   }
   function stop(){
     scheduled=0;
     if(!output)return;
     const bus=output,now=audioContext.currentTime;
-    const nodes=[ticks,bell].filter(Boolean);
-    output=ticks=bell=null;
+    const nodes=[ticks,countdown,bell].filter(Boolean);
+    output=ticks=countdown=bell=null;
     // Leave the graph connected until the playing waveform reaches silence.
     bus.gain.setTargetAtTime(0,now,.006);
     let pending=nodes.length;
@@ -1760,7 +1755,7 @@ const clockSound=(()=>{
         if(gesture)ctx.resume().then(()=>{if(ctx.state==='running')ringTimer.syncSound()}).catch(()=>{});
         return;
       }
-      if(!foley.pulse||!foley.ending){warmAudio();return}
+      if(!foley.pulse||!foley.ending||!foley.countdown){warmAudio();return}
       samples??=render(ctx);
       const wall=Date.now(),now=ctx.currentTime;
       const at=audibleTime(ctx)+(end-wall)/1000;
@@ -1798,13 +1793,17 @@ const clockSound=(()=>{
         ticks.start(first+1);
         ticks.stop(at);
       }else{ticks.disconnect();ticks=null}
+      // Three equal one-second regions share the alarm deadline, even after resume.
+      countdown=source(samples.countdown);
+      countdown.startAt=Math.max(now,at-3);
+      countdown.start(countdown.startAt,Math.max(0,now-(at-3)));
       bell=source(samples.alarm);
       bell.startAt=at;
       const alarm=bell;
       bell.onended=()=>{
         if(bell!==alarm)return;
-        alarm.disconnect();ticks?.disconnect();output.disconnect();
-        output=ticks=bell=null;scheduled=0;
+        alarm.disconnect();ticks?.disconnect();countdown?.disconnect();output.disconnect();
+        output=ticks=countdown=bell=null;scheduled=0;
       };
       bell.start(at);
     }catch{stop()}
@@ -1909,7 +1908,7 @@ const ringTimer=(()=>{
       source.buffer=dragClip;source.loop=true;source.loopStart=.1;source.loopEnd=5.7;
       source.connect(gain).connect(ctx.destination);
       gain.gain.value=0;
-      gain.gain.setTargetAtTime(.48*Math.pow(state.prefs.volume/100,1.5),ctx.currentTime,.012);
+      gain.gain.setTargetAtTime(.624*Math.pow(state.prefs.volume/100,1.5),ctx.currentTime,.012);
       source.onended=()=>{source.disconnect();gain.disconnect()};
       source.start();dragVoice={source,gain};
     }
@@ -1973,7 +1972,8 @@ const ringTimer=(()=>{
   function cancel(){clockSound.stop();saveDeadline(0);reset()}
   stop.onclick=cancel;
   $('#break-cancel').onclick=()=>{cancel();$('#break-grid button').focus()};
-  $('#break-open').onclick=()=>{
+  $('#timer-presets').onclick=()=>{
+    quickPanel.close();
     reset();
     show(panel);scheduleTick();
     paint(Date.now());
@@ -2039,9 +2039,9 @@ function refresh(){
   }
   const {done,total}=dailyCounts();
   paintProgress(done,total);
+  paintPreview(done,total);
   ringTimer.paint(now);
   paintQuick(now);
-  if(view==='orbit')paintNodes();
   if(view==='tasks')paintRows();
   $('#focus').disabled=done===total;
   if(current()&&($('#detail').open||$('#zen').open))paintDialog(current());
@@ -2130,19 +2130,13 @@ function tick(){
   if(document.hidden)return;
   const now=Date.now();
   if(!saver.open&&now-lastInput>=idleDelay)sleep(now);
-  const before=state.tasks.length;
   const {changed,finished}=settle(now);
-  // Newly due tasks can land beyond page one when the user has a long list.
-  if(changed&&state.tasks.length>before&&view==='orbit'&&!saver.open){
-    const latest=state.tasks[state.tasks.length-1];
-    if(latest?.scheduleId)page=Math.floor(list().indexOf(latest)/capacity);
-  }
   if(changed){save();dirty=true}
   if(saver.open)paintSaver(now);
   else{
     if(dirty){
       dirty=false;
-      reconcileDialogs();settings();buildNodes();
+      reconcileDialogs();settings();
       if(view==='tasks')renderList();
     }
     refresh();
@@ -2183,7 +2177,7 @@ const earth=(()=>{
     loading=true;loader.hidden=false;loader.lastElementChild.hidden=true;
     put(loader.firstElementChild,'Loading Earth');
     const script=document.createElement('script');
-    script.src='earth.js';
+    script.src='earth.js?v=950203f73188';
     script.onerror=()=>{
       script.remove();loading=false;
       put(loader.firstElementChild,'Map data unavailable');loader.lastElementChild.hidden=false;
@@ -2203,21 +2197,37 @@ const earth=(()=>{
         const polygons=country.shape.type==='Polygon'?[country.shape.coordinates]:country.shape.coordinates;
         // Open line geometry avoids artificial borders along the clipping horizon.
         const rings=polygons.flat();
-        country.lines={type:'MultiLineString',coordinates:rings};
-        country.light={type:'MultiLineString',coordinates:rings.map(ring=>{
-          if(ring.length<12)return ring;
+        country.fine=packLines(rings);
+        country.fast=packLines(rings.map(ring=>{
           const out=[ring[0]];
           for(let i=1;i<ring.length-1;i++){
             const [x,y]=out[out.length-1],p=ring[i];
-            if(Math.abs(p[0]-x)+Math.abs(p[1]-y)>.46)out.push(p);
+            if(Math.abs(p[0]-x)+Math.abs(p[1]-y)>.18)out.push(p);
           }
           out.push(ring[0]);
-          return out.length<4?ring:out;
-        })};
+          return out.length<4?[]:out;
+        }).filter(line=>line.length));
+        country.markers=country.capitals.map(([name,x,y])=>({name,point:[x,y]}));
       }
+      if(taskPreview.open&&previewTarget==='map')preview();
       request();
     };
     document.head.append(script);
+  }
+  // Render one small preview from the same borders without running a second animation loop.
+  function preview(){
+    if(!countries){load();return}
+    const ctx=mapPreview.getContext('2d');
+    ctx.clearRect(0,0,460,360);
+    const project=d3.geoOrthographic().translate([230,180]).scale(151).rotate([-lon,-lat]);
+    const trace=d3.geoPath(project,ctx);
+    ctx.strokeStyle='#fff';ctx.lineWidth=1.8;
+    ctx.beginPath();trace({type:'Sphere'});ctx.stroke();
+    ctx.globalAlpha=.21;
+    ctx.beginPath();trace(grid);ctx.stroke();
+    ctx.globalAlpha=.86;ctx.lineWidth=1.45;
+    ctx.beginPath();borders(460,360,true,false,ctx,230,180,151);
+    ctx.stroke();ctx.globalAlpha=1;
   }
   loader.lastElementChild.onclick=load;
   function sync(){
@@ -2243,9 +2253,9 @@ const earth=(()=>{
     const dx=norm(aimLon-lon),dy=aimLat-lat,dz=Math.log(aimZoom/zoom);
     const moving=!motionPref.matches&&(Math.hypot(dx,dy)*zoom>.04||Math.abs(dz)>.0006);
     if(moving){
-      const follow=1-Math.exp(-dt/(touches.size?32:51));
+      const follow=1-Math.exp(-dt/(previous?22:touches.size?32:51));
       lon=norm(lon+dx*follow);lat+=dy*follow;
-      zoom*=Math.exp(dz*(1-Math.exp(-dt/63)));
+      zoom*=Math.exp(dz*(1-Math.exp(-dt/(previous?30:63))));
       lastDraw=now;
     }else{
       lon=aimLon;lat=aimLat;zoom=aimZoom;lastDraw=0;
@@ -2286,6 +2296,9 @@ const earth=(()=>{
     glow(0,0,1,1,0,[[0,blue+'08'],[.63,blue+'11'],[.83,blue+'24'],[.925,ice+'44'],
       [.953,blue+'29'],[.978,'#0000007a'],[.988,ice+'39'],[1,white+'d4']]);
     glow(tx,ty,.98,.72,lightAngle+Math.PI/2,[[0,white+'ed'],[.14,ice+'7a'],[.52,blue+'25'],[1,blue+'00']]);
+    // Broad falloff across the sphere and reflected light along the dark limb.
+    glow(.54,.42,1.23,1.1,0,[[0,'#000000bc'],[.62,'#00000044'],[1,'#00000000']]);
+    glow(-.46,-.52,.91,.83,0,[[0,ice+'38'],[.48,blue+'16'],[1,blue+'00']]);
     glow(.47,.73,.72,.24,-.56,[[0,ice+'30'],[1,blue+'00']]);
     // A curved softbox reflection and a narrow opposite caustic.
     function reflection(start,end,inner,outer,opacity){
@@ -2304,6 +2317,72 @@ const earth=(()=>{
     g.restore();
     if(!fast)c.drawImage(glass,0,0,w,h);
   }
+  // Rotate cached unit vectors while moving. Keep the full geographic
+  // projection for picking, labels and the final stationary image.
+  function packLines(rings){
+    const vertices=new Float32Array(rings.reduce((n,line)=>n+line.length+1,0)*3);
+    let k=0;
+    for(const line of rings){
+      for(const point of line){
+        const a=point[0]*Math.PI/180,b=point[1]*Math.PI/180,r=Math.cos(b);
+        vertices[k++]=r*Math.cos(a);vertices[k++]=r*Math.sin(a);vertices[k++]=Math.sin(b);
+      }
+      vertices[k]=NaN;k+=3;
+    }
+    // A bounding sphere per block lets close-ups skip whole coastlines.
+    const blocks=[];
+    for(let i=0;i<vertices.length;i+=288){
+      const end=Math.min(vertices.length,i+288);
+      let j=i;
+      while(j<end&&Number.isNaN(vertices[j]))j+=3;
+      if(j===end)continue;
+      const x=vertices[j],y=vertices[j+1],z=vertices[j+2];
+      let reach=0;
+      for(j=Math.max(0,i-3);j<Math.min(vertices.length,end+3);j+=3){
+        if(Number.isNaN(vertices[j]))continue;
+        reach=Math.max(reach,(vertices[j]-x)**2+(vertices[j+1]-y)**2+(vertices[j+2]-z)**2);
+      }
+      blocks.push({x,y,z,reach:Math.sqrt(reach),start:i,end});
+    }
+    return {vertices,blocks};
+  }
+  function borders(w,h,fast,highlight=false,ctx=c,ox=cx,oy=cy,size=radius){
+    const a=lon*Math.PI/180,b=lat*Math.PI/180;
+    const ca=Math.cos(a),sa=Math.sin(a),cb=Math.cos(b),sb=Math.sin(b);
+    const halfW=w/(2*size),halfH=h/(2*size);
+    for(const country of highlight?[selected]:countries){
+      const {vertices:v,blocks}=fast&&(ctx!==c||zoom<4)&&!highlight?country.fast:country.fine;
+      let px,py,pz=NaN,pen=false;
+      for(const block of blocks){
+        const {x:bx,y:by,z:bz,reach,start,end}=block;
+        const f=bx*ca+by*sa;
+        if(f*cb+bz*sb < -reach||Math.abs(by*ca-bx*sa)>halfW+reach||Math.abs(f*sb-bz*cb)>halfH+reach){
+          // Bounds include both adjacent endpoints, so the seam is also outside.
+          pz=NaN;pen=false;continue;
+        }
+        for(let i=start;i<end;i+=3){
+          const u=v[i],t=v[i+1],z=v[i+2];
+          if(Number.isNaN(u)){pz=NaN;pen=false;continue}
+          const forward=u*ca+t*sa,depth=forward*cb+z*sb;
+          const x=ox+size*(t*ca-u*sa),y=oy+size*(forward*sb-z*cb);
+          if((depth>=0||pz>=0)&&!Number.isNaN(pz)&&
+             !(x<0&&px<0||x>w&&px>w||y<0&&py<0||y>h&&py>h)){
+            if(depth<0||pz<0){
+              const f=pz/(pz-depth);
+              const ex=px+(x-px)*f,ey=py+(y-py)*f;
+              if(pz<0){ctx.moveTo(ex,ey);ctx.lineTo(x,y)}
+              else{if(!pen)ctx.moveTo(px,py);ctx.lineTo(ex,ey)}
+            }else{
+              if(!pen)ctx.moveTo(px,py);
+              ctx.lineTo(x,y);
+            }
+            pen=depth>=0;
+          }else pen=false;
+          px=x;py=y;pz=depth;
+        }
+      }
+    }
+  }
   function draw(fast){
     const w=canvas.clientWidth,h=canvas.clientHeight;
     if(!w||!h)return;
@@ -2314,22 +2393,34 @@ const earth=(()=>{
     c.setTransform(ratio,0,0,ratio,0,0);c.clearRect(0,0,w,h);
     const red=document.documentElement.classList.contains('red');
     const ink=red?'#ff0000':'#effaff';
-    cx=w/2;cy=h/2;radius=Math.min(w*.425,h*.419)*zoom;
+    // Keep the whole sphere clear of the controls at 1×; zoom across the full canvas.
+    const clearance=h<=340?48:clamp(h*.03,8,24)+58;
+    cx=w/2;cy=h/2;radius=Math.min(w*.425,h*.419,Math.max(h*.22,cy-clearance))*zoom;
     projection.translate([cx,cy]).rotate([-lon,-lat]).scale(radius).clipExtent([[0,0],[w,h]]);
     drawGlass(w,h,ratio,red,fast);
     c.save();c.beginPath();c.arc(cx,cy,radius,0,Math.PI*2);c.clip();
     c.lineJoin='round';
     c.beginPath();path(grid);c.strokeStyle=ink+'29';c.lineWidth=.55;c.stroke();
     c.beginPath();
-    for(const country of countries)path(fast&&zoom<5?country.light:country.lines);
-    c.strokeStyle=ink+'da';c.lineWidth=Math.min(1.35,.76+zoom*.085);c.stroke();
+    borders(w,h,fast);
+    const line=Math.min(1.3,.78+zoom*.07);
+    if(!fast){
+      c.strokeStyle='#00000088';c.lineWidth=line+1.45;c.stroke();
+    }
+    const light=c.createLinearGradient(cx-radius*.7,cy-radius*.7,cx+radius*.7,cy+radius*.7);
+    light.addColorStop(0,ink+'ff');light.addColorStop(.51,ink+'dd');light.addColorStop(.88,ink+'86');light.addColorStop(1,ink+'da');
+    c.strokeStyle=light;c.lineWidth=line;c.stroke();
     if(selected){
-      c.beginPath();path(selected.lines);
-      c.strokeStyle=ink;c.lineWidth=2;c.shadowColor=ink;c.shadowBlur=6;c.stroke();
+      c.beginPath();borders(w,h,fast,true);
+      c.strokeStyle=ink;c.lineWidth=1.8;c.shadowColor=ink;c.shadowBlur=fast?0:3;c.stroke();
     }
     c.restore();
     c.beginPath();c.arc(cx,cy,radius,0,Math.PI*2);c.strokeStyle=ink+'ce';c.lineWidth=1;c.stroke();
     const boxes=[];
+    const dock=$('#map-dock'),dockBottom=dock.offsetTop+dock.offsetHeight+13;
+    const dockHalf=dock.offsetWidth/2+6,footTop=$('#map-foot').offsetTop-14;
+    const occupied=(x,y,half)=>y>footTop||(y<dockBottom&&Math.abs(x-cx)<dockHalf+half)||
+      boxes.some(b=>Math.abs(b.y-y)<(b.dot?13:19)&&Math.abs(b.x-x)<b.half+half);
     c.textAlign='center';c.textBaseline='middle';
     c.font='450 '+(w<550?11:13)+'px '+getComputedStyle(root).fontFamily;
     c.lineWidth=3;c.lineJoin='round';c.strokeStyle='#05070ac9';c.fillStyle=ink;
@@ -2338,18 +2429,60 @@ const earth=(()=>{
       const [x,y]=projection(country.center),s=country.name;
       if(x<0||x>w||y<12||y>h-12)return;
       const half=c.measureText(s).width/2+6;
-      if(x<half||x>w-half||boxes.some(b=>Math.abs(b.y-y)<19&&Math.abs(b.x-x)<b.half+half))return;
+      if(x<half||x>w-half||occupied(x,y,half))return;
       boxes.push({x,y,half});c.strokeText(s,x,y);c.fillText(s,x,y);
     }
-    if(selected)label(selected);
+    function capital(marker,primary){
+      if(d3.geoDistance(marker.point,[lon,lat])>1.50)return;
+      const [x,y]=projection(marker.point);
+      if(x<0||x>w||y<0||y>h)return;
+      const half=c.measureText(marker.name).width/2+5;
+      if(!primary&&occupied(x,y,5))return;
+      if(!primary)boxes.push({x,y,half:6,dot:true});
+      const tx=clamp(x,half,w-half);
+      for(const offset of [-18,18,-37,37]){
+        const ty=y+offset;
+        if(ty<10||ty>h-10||occupied(tx,ty,half))continue;
+        boxes.push({x:tx,y:ty,half});
+        c.save();
+        if(primary){
+          c.fillStyle=red?'#090000de':'#02070fe0';
+          c.fillRect(tx-half,ty-9,half*2,18);
+          c.fillStyle=ink;
+        }
+        c.strokeText(marker.name,tx,ty);c.fillText(marker.name,tx,ty);
+        c.restore();
+        break;
+      }
+      c.save();c.beginPath();c.arc(x,y,primary?4:2.6,0,Math.PI*2);
+      c.fillStyle='#050505';c.strokeStyle=ink;c.lineWidth=1.4;c.fill();c.stroke();
+      if(primary){c.fillStyle=ink;c.beginPath();c.arc(x,y,1.4,0,Math.PI*2);c.fill()}
+      c.restore();
+    }
+    if(selected){
+      // Reserve all selected pins before placing text for multi-capital countries.
+      for(const marker of selected.markers){
+        if(d3.geoDistance(marker.point,[lon,lat])>1.50)continue;
+        const [x,y]=projection(marker.point);
+        boxes.push({x,y,half:6,dot:true});
+      }
+      for(const marker of selected.markers)capital(marker,true);
+      label(selected);
+    }
+    if(zoom>=5)for(const country of countries){
+      if(country!==selected)for(const marker of country.markers)capital(marker,false);
+    }
     if(zoom>=1.4)for(const country of countries)if(country!==selected&&country.rank<=Math.min(7,1+zoom))label(country);
     put($('#map-zoom'),zoom.toFixed(1)+'×');
-    put($('#map-location'),selected?selected.region:Math.abs(lat).toFixed(1)+'°'+(lat<0?'S':'N')+'  ·  '+Math.abs(lon).toFixed(1)+'°'+(lon<0?'W':'E'));
+    put($('#map-location'),selected?(selected.capitals.map(city=>city[0]).join(' · ')||selected.region):Math.abs(lat).toFixed(1)+'°'+(lat<0?'S':'N')+'  ·  '+Math.abs(lon).toFixed(1)+'°'+(lon<0?'W':'E'));
     loader.hidden=true;
   }
   function choose(item,focus){
     selected=item||null;select.value=item?.name||'';
-    if(focus&&item){[aimLon,aimLat]=item.center;aimZoom=Math.max(aimZoom,3)}
+    if(focus&&item){
+      [aimLon,aimLat]=item.markers[0]?.point||item.center;
+      aimZoom=Math.max(aimZoom,3);
+    }
     request();
   }
   select.onchange=()=>choose(countries?.find(item=>item.name===select.value),true);
@@ -2358,13 +2491,16 @@ const earth=(()=>{
     const b=canvas.getBoundingClientRect();x-=b.left;y-=b.top;
     if(Math.hypot(x-cx,y-cy)>radius)return;
     const point=projection.invert([x,y]);
+    // Prefer the selected capital when tapping its marker on a tiny island.
+    if(selected?.markers.some(m=>d3.geoDistance(m.point,point)*radius<6))return;
     choose(countries.find(item=>d3.geoContains(item.shape,point)),false);
   }
   function pan(dx,dy){
     const degrees=(78+14/zoom)/radius;
-    aimLon=norm(aimLon-dx*degrees);aimLat=clamp(aimLat+dy*degrees,-89.9,89.9);request(true);
+    const longitudeScale=Math.max(.18,Math.cos(lat*Math.PI/180));
+    aimLon=norm(aimLon-dx*degrees/longitudeScale);aimLat=clamp(aimLat+dy*degrees,-89.9,89.9);request(true);
   }
-  function magnify(factor){const next=clamp(aimZoom*factor,1,18);if(aimZoom!==next){aimZoom=next;request(true)}}
+  function magnify(factor){const next=clamp(aimZoom*factor,1,60);if(aimZoom!==next){aimZoom=next;request(true)}}
   $('#map-in').onclick=()=>magnify(1.45);
   $('#map-out').onclick=()=>magnify(1/1.45);
   $('#map-home').onclick=()=>{aimLon=103;aimLat=21;aimZoom=1;choose(null)};
@@ -2397,6 +2533,7 @@ const earth=(()=>{
     e.preventDefault();
   };
   function pair(hands,now,aspect){
+    if(hands.length<2)releaseMapGrip=false;
     if(!active()||hands.length<2||!countries){
       if(previous){previous=null;hint()}
       return false;
@@ -2408,6 +2545,10 @@ const earth=(()=>{
       return {x:1-hand[9].x,y:hand[9].y,gap:distance(4,8)/width};
     }).sort((a,b)=>a.x-b.x);
     const [left,right]=palms.map((hand,i)=>hand.gap<(p?.held[i] ? .58 : .42));
+    if(releaseMapGrip){
+      if(left||right)return true;
+      releaseMapGrip=false;
+    }
     const mode=left&&right?'zoom':left?'left':right?'right':'idle';
     const d=Math.max(.09,Math.hypot((palms[0].x-palms[1].x)*aspect,palms[0].y-palms[1].y));
     const {x,y}=palms[left?1:0];
@@ -2417,7 +2558,7 @@ const earth=(()=>{
       previous={mode,held:[left,right],x,y,d,time:now};
       hint();return true;
     }
-    const mix=1-Math.exp(-(now-p.time)/(mode==='zoom'?65:38));
+    const mix=1-Math.exp(-(now-p.time)/(mode==='zoom'?26:19));
     p.time=now;
     if(mode==='zoom'){
       if(Math.abs(d-p.d)>.009){
@@ -2439,7 +2580,7 @@ const earth=(()=>{
   new MutationObserver(()=>request()).observe(document.documentElement,{attributes:true,attributeFilter:['class']});
   new MutationObserver(hint).observe($('#hand-bar'),{attributes:true,attributeFilter:['hidden']});
   document.addEventListener('visibilitychange',sync);
-  return {active,pick,pan,pair,sync};
+  return {active,pick,pan,pair,sync,preview};
 })();
 
 const newsFeed=(()=>{
@@ -2516,97 +2657,10 @@ const newsFeed=(()=>{
   return {sync};
 })();
 
-// Each pad voices one triad, with a shared envelope for its three pitches.
-const instrument=(()=>{
-  const key=$('#music-key'),scale=$('#music-scale'),pads=$('#music-pads'),center=$('#music-center');
-  const names='C C♯ D E♭ E F F♯ G A♭ A B♭ B'.split(' ');
-  const scales={Major:[0,2,4,5,7,9,11],Minor:[0,2,3,5,7,8,10],Dorian:[0,2,3,5,7,9,10],
-    'Major pentatonic':[0,2,4,7,9],'Minor pentatonic':[0,3,5,7,10],Chromatic:Array.from({length:12},(_,i)=>i)};
-  names.forEach((n,i)=>key.add(new Option(n,i)));
-  Object.keys(scales).forEach(n=>scale.add(new Option(n,n)));
-  let active,voiceNow,pointer=null;
-  function display(){
-    put(center.children[0],active?'Chord':'Scale');
-    put(center.children[1],active?active.dataset.name:names[+key.value]);
-    put(center.children[2],active?active.dataset.tones:scale.value);
-  }
-  function stop(){
-    if(voiceNow){
-      const {gain,tones,ctx,started}=voiceNow,t=Math.max(started+.06,ctx.currentTime);
-      gain.gain.cancelScheduledValues(t);gain.gain.setTargetAtTime(0,t,.035);
-      tones.forEach(o=>o.stop(t+.2));voiceNow=null;
-    }
-    active?.classList.remove('sounding');active=null;display();
-  }
-  function play(note){
-    if(!note||note===active||view!=='music'||document.hidden||$('dialog[open]'))return;
-    stop();
-    if(!state.prefs.sounds){notify('Turn sound on to play chords');return}
-    const Context=window.AudioContext||window.webkitAudioContext;
-    if(!Context)return;
-    const ctx=getAudio(Context);
-    if(ctx.state!=='running')ctx.resume().catch(()=>{});
-    const t=ctx.currentTime,gain=ctx.createGain(),level=.115*Math.pow(state.prefs.volume/100,1.5);
-    gain.gain.setValueAtTime(0,t);gain.gain.linearRampToValueAtTime(level,t+.012);
-    gain.gain.setTargetAtTime(level*.54,t+.02,.28);gain.connect(ctx.destination);
-    const tones=note.dataset.pitches.split(',').flatMap(pitch=>[1,.17,.04].map((weight,i)=>{
-      const o=ctx.createOscillator(),v=ctx.createGain();
-      o.frequency.value=440*2**((Number(pitch)-9)/12)*(i+1);
-      v.gain.value=weight;o.connect(v).connect(gain);o.start(t);return o;
-    }));
-    voiceNow={gain,tones,ctx,started:t};active=note;active.classList.add('sounding');display();
-  }
-  function draw(){
-    stop();
-    const steps=scales[scale.value],step=2*Math.PI/steps.length;
-    // Pentatonic roots borrow their triads from the corresponding parent key.
-    const parent=steps.length===5?scales[scale.value.split(' ')[0]]:steps;
-    const tonic=+key.value;
-    const spell=(pitch,degree)=>{
-      if(parent.length===12)return names[pitch%12];
-      const letters='CDEFGAB',index=(letters.indexOf(names[tonic][0])+degree)%7;
-      const delta=(pitch-[0,2,4,5,7,9,11][index]+18)%12-6;
-      return letters[index]+(delta<0?'♭':'♯').repeat(Math.abs(delta));
-    };
-    const xy=(r,a)=>[r*Math.sin(a),-r*Math.cos(a)];
-    pads.innerHTML=steps.map((s,i)=>{
-      const mid=i*step,a=mid-step/2+.012,b=mid+step/2-.012;
-      const d='M'+xy(225,a)+'A225 225 0 0 1 '+xy(225,b)+'L'+xy(124,b)+'A124 124 0 0 0 '+xy(124,a)+'Z';
-      const [x,y]=xy(175,mid),degree=parent.indexOf(s);
-      const offsets=parent.length===12?[s,s+4,s+7]:[0,2,4].map(n=>parent[(degree+n)%7]+(degree+n>=7?12:0));
-      const pitches=offsets.map(n=>tonic+n-(tonic>5?12:0));
-      const tones=offsets.map((n,j)=>spell(tonic+n,degree+2*j));
-      const symbol=tones[0]+(offsets[2]-s===6?'°':offsets[1]-s===3?'m':'');
-      return '<g><path role="button" tabindex="0" aria-label="Play '+symbol+' chord" class="music-note" data-pitches="'+pitches+'" data-tones="'+tones.join(' · ')+'" data-name="'+symbol+'" d="'+d+'"/><text x="'+x+'" y="'+y+'">'+symbol+'</text></g>';
-    }).join('');
-  }
-  key.onchange=scale.onchange=draw;
-  pads.onpointerdown=e=>{
-    if(!e.isPrimary||e.button!==0||!e.target.matches('.music-note'))return;
-    e.preventDefault();
-    pointer=e.pointerId;pads.setPointerCapture(pointer);play(e.target);
-  };
-  pads.onpointermove=e=>{
-    if(pointer===e.pointerId)play(document.elementFromPoint(e.clientX,e.clientY)?.closest('.music-note'));
-  };
-  pads.onlostpointercapture=pads.onpointercancel=pads.onpointerup=e=>{
-    if(e.pointerId===pointer){pointer=null;stop()}
-  };
-  pads.onkeydown=e=>{
-    if(e.key===' '||e.key==='Enter'){e.preventDefault();if(!e.repeat)play(e.target)}
-  };
-  pads.onkeyup=e=>{if(e.key===' '||e.key==='Enter')stop()};
-  pads.onfocusout=stop;
-  window.addEventListener('blur',stop);
-  document.addEventListener('visibilitychange',stop);
-  draw();
-  return {play,stop};
-})();
-
 // Camera frames stay in memory. Only this page receives a virtual cursor.
 const handControl=(()=>{
   const toggle=$('#hand-toggle'),off=$('#hand-off'),info=$('#hand-info');
-  const feed=$('#hand-feed'),video=feed.querySelector('video'),cursor=$('#hand-cursor');
+  const feed=$('#hand-feed'),video=$('#hand-window video'),cursor=$('#hand-cursor');
   const idle='Camera off · Processed on this device only';
   let generation=0,enabled=false,stream,tracker,frame,library;
   let pos=null,hover=null,armed=false,closed=false,holding=0,opened=0,lastSeen=0;
@@ -2616,7 +2670,7 @@ const handControl=(()=>{
       return [key,embedded?embedded.textContent:new URL('tracking/'+key+'.bin',document.baseURI).href];
     }));
   }
-  async function createTracker(assets){
+  async function createTracker(assets,count){
     async function bytes(name){
       const source=assets[name];
       let blob;
@@ -2638,23 +2692,43 @@ const handControl=(()=>{
       urls.push(url);return url;
     }
     try{
-      library??=await import(await asset('vision'));
-      const [wasmLoaderPath,wasmBinaryPath,modelAssetBuffer]=await Promise.all([
-        asset('loader'),asset('binary','application/wasm'),bytes('model')
+      const vision=library||asset('vision').then(url=>import(url));
+      const [wasmLoaderPath,wasmBinaryPath,modelAssetBuffer,loaded]=await Promise.all([
+        asset('loader'),asset('binary','application/wasm'),bytes('model'),vision
       ]);
+      library=loaded;
       const files={wasmLoaderPath,wasmBinaryPath};
       return await library.HandLandmarker.createFromOptions(files,{
         baseOptions:{modelAssetBuffer,delegate:'CPU'},
-        runningMode:'VIDEO',numHands:1,minHandDetectionConfidence:.76,minHandPresenceConfidence:.72,minTrackingConfidence:.68
+        runningMode:'VIDEO',numHands:count,minHandDetectionConfidence:.83,minHandPresenceConfidence:.79,minTrackingConfidence:.72
       });
     }finally{urls.forEach(url=>URL.revokeObjectURL(url))}
   }
+  // Use an independent scale so hovering never changes layout or task paths.
+  let enlarged=null;
+  function resizeTarget(node,scale){
+    const from=getComputedStyle(node).scale;
+    node.getAnimations().find(a=>a.id==='hand-grow')?.cancel();
+    if(scale===1)node.style.removeProperty('scale');
+    else node.style.scale=String(scale);
+    if(!motionPref.matches&&state.prefs.moving&&node.isConnected){
+      node.animate([{scale:from==='none'?'1':from},{scale:String(scale)}],
+        {id:'hand-grow',duration:145,easing:'cubic-bezier(.2,.75,.3,1)'});
+    }
+  }
   function mark(el){
     if(el===hover)return;
+    if(enlarged){resizeTarget(enlarged,1);enlarged=null}
     hover?.classList.remove('hand-over');hover=el;hover?.classList.add('hand-over');
+    if(!el?.matches('button:not(:disabled,#water),a[href]'))return;
+    enlarged=el;
+    const box=enlarged.getBoundingClientRect();
+    const edge=Math.max(0,Math.min(box.left,box.top,innerWidth-box.right,innerHeight-box.bottom));
+    const width=Math.max(1,box.width,box.height);
+    resizeTarget(enlarged,1+Math.min(.24,12/width,2*edge/width));
   }
   function clearHand(){
-    release(true);filter.reset();candidate=null;goal=null;mark(null);pos=null;armed=closed=false;holding=opened=0;
+    release(true);filter.reset();hitTime=-Infinity;candidate=null;goal=null;mark(null);pos=null;armed=closed=false;holding=opened=0;
     if(cursor.hidePopover&&cursor.matches(':popover-open'))cursor.hidePopover();
     cursor.hidden=true;off.classList.remove('tracked');
   }
@@ -2672,6 +2746,7 @@ const handControl=(()=>{
   scan.onclick=null;
   function beginScan(){
     scanSince=null;scanLast=0;
+    scan.classList.add('preparing');
     scan.classList.remove('complete');
     scan.classList.toggle('still',motionPref.matches||!state.prefs.moving);
     for(const el of outlines)el.classList.remove('found');
@@ -2682,22 +2757,24 @@ const handControl=(()=>{
     show(scan);
   }
   function readScan(hands,now){
+    scan.classList.remove('preparing');
     if(scan.classList.contains('complete'))return;
     const count=hands.length;
     const side=count===1&&hands[0][9].x<.5?1:0;
     outlines.forEach((el,i)=>el.classList.toggle('found',count===2||count===1&&i===side));
     put($('#scan-count'),count+' / 2 HANDS');
-    put($('#scan-status'),count===2?'Hold both hands steady':count?'Bring your other hand into view':'Raise both hands in front of the camera');
+    put($('#scan-status'),count===2?'Hold both hands steady':count?'Show your other open palm':'Show both open palms to the camera');
     if(count!==2||now-scanLast>350)scanSince=null;
     scanLast=now;
     if(count===2)scanSince??=now;
-    const fraction=count===2?Math.min(1,(now-scanSince)/750):0;
+    const fraction=count===2?Math.min(1,(now-scanSince)/500):0;
     meter.style.transform='scaleX('+fraction+')';
     if(fraction===1){
       scan.classList.add('complete');
+      cue('hand-scan');
       put($('#scan-title'),'Scan complete');
       put($('#scan-status'),'Pinch to click · Hold to drag');
-      scanTimer=setTimeout(endScan,650);
+      scanTimer=setTimeout(endScan,320);
     }
   }
   // Measure extension relative to palm size so the gesture works at different distances.
@@ -2709,6 +2786,7 @@ const handControl=(()=>{
   let tracks=[];
   function confirmedHands(detections,now,aspect){
     const available=tracks.filter(t=>now-t.time<220);
+    const primary=available[0];
     const next=[],hands=[];
     const distance=(a,b)=>Math.hypot((a.x-b.x)*aspect,a.y-b.y);
     for(const points of detections){
@@ -2718,22 +2796,52 @@ const handControl=(()=>{
       if(size<.034||width<.25*length||length<.44*width)continue;
       const center=points[9];
       if(center.x<0||center.x>1||center.y<0||center.y>1)continue;
-      const fingers=[5,9,13,17].filter(i=>{
-        const span=distance(points[i],points[i+1])+distance(points[i+1],points[i+2])+distance(points[i+2],points[i+3]);
-        return span>size*.18&&span<size*2.6;
+      // Validate a new palm before allowing pinches or closed-hand poses.
+      // A steady pattern on clothing can otherwise accumulate unlimited hits.
+      const wrist=points[0];
+      const bases=[5,9,13,17];
+      let plausible=0,extended=0;
+      for(const i of bases){
+        const base=points[i],joint=points[i+1],middle=points[i+2],tip=points[i+3];
+        const span=distance(base,joint)+distance(joint,middle)+distance(middle,tip);
+        if(span<size*.16||span>size*2.45)continue;
+        plausible++;
+        if(distance(base,tip)>.74*span&&distance(wrist,tip)>distance(wrist,joint)+size*.14)extended++;
+      }
+      if(plausible<3||next.some(t=>distance(center,t.center)<size*.35))continue;
+      const across=points[17],index=points[5];
+      const area=Math.abs((across.x-index.x)*(wrist.y-index.y)-
+        (across.y-index.y)*(wrist.x-index.x))*aspect;
+      const knuckles=bases.slice(1).every((i,j)=>{
+        const gap=distance(points[bases[j]],points[i]);
+        return gap>size*.07&&gap<size*.66;
       });
-      if(fingers.length<3||next.some(t=>distance(center,t.center)<size*.22))continue;
-      let match=-1,best=size*1.25;
+      const spread=distance(points[8],points[20]);
+      const palm=extended>=3&&knuckles&&area>size*size*.28&&
+        spread>size*.48&&spread<size*2.6&&distance(points[4],points[8])>size*.42;
+      let match=-1,best=Infinity;
       available.forEach((t,i)=>{
-        const d=distance(t.center,center);
-        if(d<best&&Math.abs(Math.log(size/t.size))<.65){match=i;best=d}
+        const d=distance(t.center,center)/Math.max(size,t.size);
+        const change=Math.abs(Math.log(size/t.size));
+        const cost=d+change*.5;
+        if(cost<best&&d<(t.locked ? .97 : .58)&&change<(t.locked ? .49 : .28)){match=i;best=cost}
       });
       const prior=match<0?null:available.splice(match,1)[0];
-      const hits=(prior?.hits||0)+1;
-      next.push({center,size,time:now,hits});
-      if(hits>=3)hands.push(points);
+      if(!prior?.locked&&!palm)continue;
+      const start=prior?.start??now,hits=(prior?.hits||0)+1;
+      const locked=prior?.locked||(hits>=4&&now-start>=120);
+      const track={center,size,time:now,start,hits,locked};
+      // Keep the cursor on the same palm if the detector changes result order.
+      if(primary&&prior===primary){
+        next.unshift(track);
+        if(locked)hands.unshift(points);
+      }else{
+        next.push(track);
+        if(locked)hands.push(points);
+      }
     }
-    tracks=next.concat(available).slice(0,4);
+    // Only verified hands get a brief grace period during occlusion.
+    tracks=next.concat(available.filter(t=>t.locked)).slice(0,4);
     return hands;
   }
   function redGesture(hands,now,aspect){
@@ -2791,7 +2899,7 @@ const handControl=(()=>{
         const on=!document.documentElement.classList.contains('red');
         setRed(on);
         try{sessionStorage.setItem('orbit.red',on?'on':'off')}catch{}
-        cue(on?'open':'close');put(info,on?'Red Mode on':'Red Mode off');
+        cue(on?'red-on':'click');put(info,on?'Red Mode on':'Red Mode off');
       }
     }else palmHold.fist=null;
     return true;
@@ -2825,7 +2933,8 @@ const handControl=(()=>{
     self.onmessage=async({data})=>{
       try{
         if(data.assets){
-          model=await createTracker(data.assets);
+          count=data.count;
+          model=await createTracker(data.assets,count);
           self.postMessage({ready:true});
           return;
         }
@@ -2840,8 +2949,8 @@ const handControl=(()=>{
     };
   }
   let pendingWorker;
-  async function openTracker(){
-    if(typeof Worker==='undefined'||typeof OffscreenCanvas==='undefined'||!window.createImageBitmap)return createTracker(trackingAssets());
+  async function openTracker(count){
+    if(typeof Worker==='undefined'||typeof OffscreenCanvas==='undefined'||!window.createImageBitmap)return createTracker(trackingAssets(),count);
     const source='let library;'+createTracker.toString()+';('+trackingWorker.toString()+')();';
     const url=URL.createObjectURL(new Blob([source],{type:'text/javascript'}));
     let worker,fail;
@@ -2854,7 +2963,7 @@ const handControl=(()=>{
       });
       const cancel=()=>{worker.terminate();fail(Error('Tracking stopped'))};
       pendingWorker=cancel;
-      worker.postMessage({assets:trackingAssets()});
+      worker.postMessage({assets:trackingAssets(),count});
       try{await ready}finally{if(pendingWorker===cancel)pendingWorker=null}
       return {
         close:cancel,
@@ -2872,7 +2981,7 @@ const handControl=(()=>{
       worker?.terminate();
       if(!enabled||worker&&error.message==='Tracking stopped')throw error;
       console.warn('Using local tracking fallback',error.message);
-      return createTracker(trackingAssets());
+      return createTracker(trackingAssets(),count);
     }finally{URL.revokeObjectURL(url)}
   }
   const keys=$('#airkeys'),rowsBox=$('#key-rows'),preview=$('#key-preview');
@@ -3060,7 +3169,7 @@ const handControl=(()=>{
     }).sort((a,b)=>a.x-b.x);
     const fresh=now-pairTime>200;
     if(fresh){clearHand();grab=null}
-    const mix=fresh?1:1-Math.exp(-(now-pairTime)/70);
+    const mix=fresh?1:1-Math.exp(-(now-pairTime)/42);
     function ease(p,q){
       if(!q||fresh)return p;
       return {x:q.x+mix*(p.x-q.x),y:q.y+mix*(p.y-q.y),gap:p.gap};
@@ -3190,7 +3299,7 @@ function handFilter(){
     const speed=Math.hypot(dx,dy)*gain*1000/dt;
     const sweep=clamp((speed-.23)/.95,0,1);
     const ease=sweep*sweep*(3-2*sweep);
-    const follow=1-Math.exp(-dt/(65-55*ease));
+    const follow=1-Math.exp(-dt/(42-33*ease));
     const travel=follow*gain*(1+1.12*ease)*((state.prefs.handDps??100)/100);
     const x=clamp(r.x+dx*travel,0,1),y=clamp(r.y+dy*travel,0,1);
     reach={u:r.u+dx*follow,v:r.v+dy*follow,x,y,gain,time:now};
@@ -3214,27 +3323,103 @@ function handFilter(){
       suspect={x,y};return null;
     }
     suspect=null;last=now;
-    const blend=1-Math.exp(-dt/53);
+    const blend=1-Math.exp(-dt/34);
     vx+=((x-previous.x)/dt-vx)*blend;
     vy+=((y-previous.y)/dt-vy)*blend;
     previous={x,y};
     const speed=Math.hypot(vx,vy)/scale;
     const error=Math.hypot(x-anchor.x,y-anchor.y)/scale;
     // Strong damping at rest, low latency during a sweep or a deliberate correction.
-    const motion=Math.max(0,speed-.085)+Math.max(0,error-7)*.012;
-    const gain=1-Math.exp(-dt*(.006+Math.min(.12,motion*.095)));
+    const motion=Math.max(0,speed-.075)+Math.max(0,error-4)*.025;
+    // Let a small correction settle without a long, slow drift into the target.
+    const correction=clamp((error-1.35)/2.5,0,1);
+    const gain=1-Math.exp(-dt*(.0038+correction*.027+Math.min(.14,motion*.15)));
     anchor.x+=(x-anchor.x)*gain;anchor.y+=(y-anchor.y)*gain;
     width+=(palm-width)*(1-Math.exp(-dt/130));
-    return {...anchor,width};
+    // Bridge camera frames only during deliberate travel. Limit the lead near a stop.
+    const lead=clamp((speed-.14)*3,0,1)*Math.min(1,error/9);
+    return {...anchor,width,vx:vx*lead,vy:vy*lead};
   }
   return {sample,reset,project};
 }
   const bar=$('#hand-bar'),monitor=$('#hand-window'),viewButton=$('#hand-view');
   const mini=feed.querySelector('canvas'),screen=monitor.querySelector('canvas');
   const links=[[0,1,2,3,4],[0,5,6,7,8],[5,9,10,11,12],[9,13,14,15,16],[13,17,18,19,20],[17,0]];
+  // Mirror verified landmarks only. Never copy camera pixels into the task preview.
+  function drawTaskHands(hands,aspect){
+    const w=taskHands.clientWidth,h=taskHands.clientHeight;
+    if(!w||!h)return;
+    const dpr=Math.min(devicePixelRatio,2);
+    if(taskHands.width!==Math.round(w*dpr)||taskHands.height!==Math.round(h*dpr)){
+      taskHands.width=Math.round(w*dpr);taskHands.height=Math.round(h*dpr);
+    }
+    const c=taskHands.getContext('2d');
+    c.setTransform(dpr,0,0,dpr,0,0);
+    c.clearRect(0,0,w,h);
+    const ink=document.documentElement.classList.contains('red')?'#ff3838':'#fff';
+    c.strokeStyle=c.fillStyle=ink;
+    c.lineJoin=c.lineCap='round';
+    c.globalAlpha=.17;c.lineWidth=1;
+    c.beginPath();
+    for(const x of [10,w-10])for(const y of [10,h-10]){
+      c.moveTo(x+(x<w/2?10:-10),y);c.lineTo(x,y);c.lineTo(x,y+(y<h/2?10:-10));
+    }
+    c.stroke();
+    for(const hand of hands){
+      const xs=hand.map(p=>(1-p.x)*aspect),ys=hand.map(p=>p.y);
+      const l=Math.min(...xs),r=Math.max(...xs),t=Math.min(...ys),b=Math.max(...ys);
+      const scale=Math.min(h*1.6,h*.76/Math.max(b-t,.01),w*.42/Math.max(r-l,.01));
+      const mx=(l+r)/2,my=(t+b)/2;
+      const pad=(r-l)*scale/2+10;
+      const cx=clamp(mx/aspect*w,pad,w-pad),cy=h*(.5+clamp((my-.5)*.28,-.07,.07));
+      const xy=xs.map((x,i)=>[cx+(x-mx)*scale,cy+(ys[i]-my)*scale]);
+      const distance=(i,j)=>Math.hypot(xs[i]-xs[j],ys[i]-ys[j]);
+      const palm=Math.max(.025,distance(5,17),distance(0,9)*.78);
+      const pinch=distance(4,8)<palm*(spreadStart==null?.42:.58);
+      c.globalAlpha=.12;
+      c.beginPath();
+      for(const i of [0,1,2,5,9,13,17])c.lineTo(...xy[i]);
+      c.closePath();c.fill();
+      c.beginPath();
+      for(const path of links)path.forEach((i,k)=>c[k?'lineTo':'moveTo'](...xy[i]));
+      c.lineWidth=clamp(palm*scale*.19,3,10);c.stroke();
+      c.globalAlpha=.9;c.lineWidth=1.3;c.stroke();
+      xy.forEach(([x,y],i)=>{
+        c.beginPath();c.arc(x,y,i===4||i===8?2.7:1.55,0,Math.PI*2);c.fill();
+      });
+      if(pinch){
+        c.beginPath();c.arc((xy[4][0]+xy[8][0])/2,(xy[4][1]+xy[8][1])/2,7,0,Math.PI*2);c.stroke();
+      }
+    }
+  }
+  let panelPosition=null,dragPanel=null;
+  function placeMonitor(x,y){
+    if(monitor.hidden)return;
+    const w=monitor.offsetWidth,h=monitor.offsetHeight;
+    const left=clamp(x??(state.prefs.handSide==='right'?innerWidth-w-16:16),6,Math.max(6,innerWidth-w-6));
+    const top=clamp(y??($('.topbar').getBoundingClientRect().bottom+10),6,Math.max(6,innerHeight-h-6));
+    monitor.style.transform='translate3d('+left+'px,'+top+'px,0)';
+    panelPosition={left,top};
+  }
+  function fitMonitor(){placeMonitor(panelPosition?.left,panelPosition?.top)}
+  new ResizeObserver(fitMonitor).observe(monitor);
+  window.addEventListener('resize',fitMonitor);
+  new MutationObserver(([change])=>{if(change.oldValue!==document.body.dataset.handSide){panelPosition=null;placeMonitor()}}).observe(document.body,{attributes:true,attributeFilter:['data-hand-side'],attributeOldValue:true});
+  monitor.onpointerdown=e=>{
+    if(!e.isPrimary||e.button!==0||e.target.closest('button'))return;
+    const rect=monitor.getBoundingClientRect();
+    dragPanel={id:e.pointerId,x:e.clientX-rect.left,y:e.clientY-rect.top};
+    monitor.setPointerCapture(e.pointerId);
+  };
+  monitor.onpointermove=e=>{
+    if(dragPanel?.id===e.pointerId)placeMonitor(e.clientX-dragPanel.x,e.clientY-dragPanel.y);
+  };
+  monitor.onpointerup=monitor.onpointercancel=monitor.onlostpointercapture=()=>{dragPanel=null};
+  monitor.querySelector('button').onclick=()=>showMonitor(false);
   function showMonitor(on){
-    document.body.classList.toggle('hand-strip',on);
     monitor.hidden=!on;
+    if(on)fitMonitor();
+    else{dragPanel=null;screen.width=0}
     viewButton.setAttribute('aria-pressed',String(on));
     viewButton.setAttribute('aria-label',on?'Close hand view':'Hand view');
     viewButton.dataset.tip=viewButton.getAttribute('aria-label');
@@ -3276,6 +3461,10 @@ function handFilter(){
   }
   function drawHand(points,second){
     const aspect=video.videoWidth/video.videoHeight;
+    if(!monitor.hidden&&monitor.dataset.aspect!==String(aspect)){
+      monitor.dataset.aspect=aspect;
+      monitor.querySelector('.hand-lens').style.aspectRatio=String(aspect);
+    }
     if(gameMode)drawLive([points,second].filter(Boolean),aspect);
     for(const canvas of [mini,screen]){
       if(canvas===mini?!$('#settings').open:monitor.hidden)continue;
@@ -3285,6 +3474,22 @@ function handFilter(){
       if(canvas.width!==w||canvas.height!==h){canvas.width=w;canvas.height=h}
       const c=canvas.getContext('2d');
       c.clearRect(0,0,w,h);
+      if(canvas===screen){
+        const red=document.documentElement.classList.contains('red');
+        c.strokeStyle=red?'#ff2929':'#fff';c.lineWidth=1.35*ratio;c.lineJoin='round';
+        c.fillStyle='#090909';c.shadowColor='#000';c.shadowBlur=2*ratio;
+        for(const hand of [points,second]){
+          if(!hand)continue;
+          const xy=hand.map(p=>[(1-p.x)*w,p.y*h]);
+          c.beginPath();
+          for(const chain of links)chain.forEach((i,k)=>c[k?'lineTo':'moveTo'](...xy[i]));
+          c.stroke();
+          xy.forEach(([x,y],i)=>{
+            c.beginPath();c.arc(x,y,ratio*(i===4||i===8?2.9:1.45),0,Math.PI*2);c.fill();c.stroke();
+          });
+        }
+        continue;
+      }
       if(!points)continue;
       // Render landmarks only. Fit the hand while preserving its proportions.
       const xs=points.map(p=>1-p.x),ys=points.map(p=>p.y);
@@ -3308,7 +3513,7 @@ function handFilter(){
     }
     if(!monitor.hidden){
       monitor.classList.toggle('locked',!!points);
-      put(monitor.querySelector('p'),!points?'Searching':closed?(dragging?'Holding':'Pinching'):'Open hand');
+      put(monitor.querySelector('p'),second?'2 hands':!points?'Searching':closed?(dragging?'Holding':'Pinching'):'1 hand');
     }
   }
   const filter=handFilter();
@@ -3340,10 +3545,10 @@ function handFilter(){
   }
   let reachScale=1;
   const rays=Array.from({length:8},(_,i)=>[Math.cos(i*Math.PI/4),Math.sin(i*Math.PI/4)]);
-  function hitAt(x,y){
-    const el=document.elementFromPoint(x,y);
+  function hitAt(x,y,el=document.elementFromPoint(x,y)){
     const panel=el?.closest('dialog[open]');
     const control=el?.closest(controls);
+    if(el?.closest('#hand-window'))return el.closest('button')||monitor;
     if(panel&&!control){
       const close=panel.querySelector('[data-close]');
       if(close){
@@ -3358,13 +3563,19 @@ function handFilter(){
       if(box.width&&r>=box.width*.39&&r<=box.width*.53)return $('#timer-track');
     }
     // Prefer the exact hit. Only extend into empty space within the same panel.
-    if(!control&&reachScale>1.1){
-      const radius=14*(reachScale-1);
+    if(!control){
+      const radius=12+8*(reachScale-1);
+      let closest=null,best=radius+.01;
       for(const [dx,dy] of rays){
         const near=document.elementFromPoint(x+dx*radius,y+dy*radius)?.closest(controls);
         if(!near||near.disabled||near.closest('dialog[open]')!==panel||near.id==='water')continue;
-        return near.control||near;
+        const target=near.control||near;
+        if(target.disabled||(!target.matches('button,a[href]')&&reachScale<=1.1))continue;
+        const rect=target.getBoundingClientRect();
+        const distance=Math.hypot(Math.max(rect.left-x,0,x-rect.right),Math.max(rect.top-y,0,y-rect.bottom));
+        if(distance<best){best=distance;closest=target}
       }
+      return closest;
     }
     return control;
   }
@@ -3374,15 +3585,14 @@ function handFilter(){
     if(!p)return;
     const t=p.target;
     t?.classList.remove('hand-held');
-    if(p.node&&pressedNode==='hand'){pressedNode=null;syncMotion()}
+    if(t===monitor)return;
     if(t?.id==='timer-track'){
       ringTimer.handDrag(cancel?'cancel':'end',pos?.x,pos?.y);return;
     }
     if(t?.id==='globe'){if(!cancel&&!p.moved)earth.pick(p.x,p.y);return}
-    if(p.music){instrument.stop();return}
     if(p.back){
       if(!cancel&&p.back.open&&panelAt(p.x,p.y)===p.back){
-        dismiss(p.back);cue('close');
+        dismiss(p.back);cue();
       }
       return;
     }
@@ -3407,6 +3617,7 @@ function handFilter(){
   function adjustHold(){
     const p=press,t=p.target;
     if(p.back)return;
+    if(t===monitor){placeMonitor(p.origin.left+pos.x-p.x,p.origin.top+pos.y-p.y);return}
     if(t?.id==='timer-track'){ringTimer.handDrag('move',pos.x,pos.y);return}
     if(t?.id==='globe'){
       if(Math.hypot(pos.x-p.x,pos.y-p.y)>9)p.moved=true;
@@ -3439,10 +3650,8 @@ function handFilter(){
     while(scroll&&!(scroll.scrollHeight>scroll.clientHeight+2&&/auto|scroll/.test(getComputedStyle(scroll).overflowY)))scroll=scroll.parentElement;
     const d=new Date();
     const back=t?.matches('[data-close]')?t.closest('dialog[open]'):null;
-    press={back,target:t,x:pos.x,y:pos.y,at:now,scroll,top:scroll?.scrollTop,value:t?.value,
-      node:t?.matches('.node'),base:t?.valueAsNumber>=0?t.valueAsNumber/60000:d.getHours()*60+d.getMinutes()};
-    if(t?.matches('.music-note')){press.music=true;instrument.play(t)}
-    if(press.node){pressedNode='hand';syncMotion()}
+    press={back,origin:panelPosition,target:t,x:pos.x,y:pos.y,at:now,scroll,top:scroll?.scrollTop,value:t?.value,
+      base:t?.valueAsNumber>=0?t.valueAsNumber/60000:d.getHours()*60+d.getMinutes()};
     t?.classList.add('hand-held');
     if(t?.id==='timer-track')ringTimer.handDrag('begin',pos.x,pos.y);
     if(t?.type==='range')adjustHold();
@@ -3454,37 +3663,40 @@ function handFilter(){
     if(!pos||!goal)return;
     if(now-lastSeen>220){clearHand();return}
     dragging=!!press&&(now-press.at>=250||
-      ((press.music||press.target?.id==='timer-track'||press.target?.type==='range')&&
+      ((press.target?.id==='timer-track'||press.target?.type==='range')&&
        now-press.at>=65&&Math.hypot(goal.x-press.x,goal.y-press.y)>12));
     if((!press&&!holding)||(dragging&&!opened&&!press.back)){
-      const delta=Math.hypot(goal.x-pos.x,goal.y-pos.y);
-      const mix=1-Math.exp(-dt/clamp(26-delta*.15,13,26));
-      if(delta>.65){pos.x+=(goal.x-pos.x)*mix;pos.y+=(goal.y-pos.y)*mix}
+      const age=Math.max(0,now-lastSeen);
+      const vx=goal.vx||0,vy=goal.vy||0;
+      const lead=press?0:Math.min(age,22,12/Math.max(.01,Math.hypot(vx,vy)));
+      const dx=clamp(goal.x+vx*lead,5,innerWidth-5)-pos.x;
+      const dy=clamp(goal.y+vy*lead,5,innerHeight-5)-pos.y;
+      const delta=Math.hypot(dx,dy);
+      const mix=1-Math.exp(-dt/clamp(20-delta*.25,12,20));
+      if(delta>.65){pos.x+=dx*mix;pos.y+=dy*mix}
       if(!lastMotion||Math.hypot(pos.x-lastMotion.x,pos.y-lastMotion.y)>24){
         lastMotion={...pos};lastInput=Date.now();
       }
     }
     if(gameMode==="catch")movePaddle(pos.x);
-    const panel=panelAt(pos.x,pos.y);
+    // Read hit geometry before moving the cursor to avoid forcing a second layout.
+    const under=document.elementFromPoint(pos.x,pos.y);
+    const panel=under?.closest('dialog[open]');
+    const check=!press&&(Math.hypot(pos.x-hitX,pos.y-hitY)>=1.5||now-hitTime>=65||hover&&!hover.isConnected);
+    const target=check?hitAt(pos.x,pos.y,under):null;
     placeCursor(panel);
     cursor.classList.toggle('back-hint',!!panel&&outside(panel,pos.x,pos.y)&&!flight);
     cursor.classList.toggle('flip-hint',pos.x>innerWidth-(palmHold?.ready ? 220 : 100));
     cursor.style.transform='translate3d('+(pos.x-14)+'px,'+(pos.y-14)+'px,0) scale('+reachScale+')';
     cursor.classList.toggle('closed',closed);
     cursor.classList.toggle('grabbing',dragging);
-    // Recheck stationary targets at a lower cadence for orbit motion.
+    // Recheck stationary targets at a lower cadence.
     if(press)mark(press.target);
-    else if(hitX!==pos.x||hitY!==pos.y||now-hitTime>=65||(hover&&!hover.isConnected)){
+    else if(check){
       hitX=pos.x;hitY=pos.y;hitTime=now;
-      mark(hitAt(pos.x,pos.y));
+      mark(target);
     }
-    if(press?.music&&dragging){
-      const note=document.elementFromPoint(pos.x,pos.y)?.closest('.music-note');
-      if(note&&note!==press.target&&now-press.at>55){
-
-        press.target.classList.remove('hand-held');press.target=note;instrument.play(note);
-      }
-    }else if(dragging&&!opened&&now-lastSeen<90)adjustHold();
+    if(dragging&&!opened&&now-lastSeen<90)adjustHold();
   }
   function update(points,now){
     drawHand(points);
@@ -3515,7 +3727,7 @@ function handFilter(){
     if(gap>.59){
       holding=0;candidate=null;
       if(!opened)opened=now;
-      else if(now-opened>=24){
+      else if(now-opened>=16){
         if(press)release();
         if(!enabled)return;
         armed=true;
@@ -3523,11 +3735,15 @@ function handFilter(){
     }else if(gap<.36&&armed){
       opened=0;
       if(!holding){holding=now;candidate=hover}
-      else if(now-holding>=24)begin(now);
+      else if(now-holding>=16)begin(now);
     }else{holding=opened=0;candidate=null}
     put(info,palmHold?.ready?'Make a fist to toggle Red Mode':closed?'Holding · Release to click':'Tracking · Pinch to click · Shift + H to stop');
   }
 
+  // Keep the second hand available through the Today → preview transition.
+  function handCount(){
+    return taskPreview.open||scan.open||isDual()||earth.active()||(!gameMode&&view==='orbit')?2:1;
+  }
   async function start(){
     if(!navigator.mediaDevices?.getUserMedia||!window.DecompressionStream){
       put(info,'Open this file in a recent Chrome or Edge browser with camera access.');return;
@@ -3539,7 +3755,15 @@ function handFilter(){
     enabled=true;bar.hidden=off.hidden=false;put(toggle,'Stop');toggle.setAttribute('aria-pressed','true');
     put(info,'Allow camera access in your browser to begin.');
     try{
-      const input=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:'user',width:{ideal:960},height:{ideal:720},frameRate:{ideal:30,max:30}}});
+      const camera=navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:'user',width:{ideal:960},height:{ideal:720},frameRate:{ideal:30,max:30}}});
+      let count=handCount();
+      // Prepare the local model while camera permission and playback settle.
+      const preparing=openTracker(count).then(model=>{
+        if(id!==generation){model.close();return}
+        tracker=model;
+        return model;
+      },error=>({error}));
+      const input=await camera;
       if(id!==generation){input.getTracks().forEach(t=>t.stop());return}
       stream=input;
       input.getVideoTracks()[0].onended=()=>{if(id===generation)stop('Camera disconnected. Enable to try again.')};
@@ -3547,14 +3771,14 @@ function handFilter(){
       put(info,'Starting local hand tracking…');
       await video.play();
       if(id!==generation)return;
-      const model=await openTracker();
-      if(id!==generation){model.close();return}
-      tracker=model;
-      if(scan.open)put($('#scan-status'),'Raise both hands in front of the camera');
-      let last=0,time=-1,videoFrame=-1,busy=false,count=1;
+      const model=await preparing;
+      if(id!==generation)return;
+      if(model.error)throw model.error;
+      if(scan.open)put($('#scan-status'),'Show both open palms to the camera');
+      let last=0,time=-1,videoFrame=-1,busy=false,pendingFrame=false;
       async function detect(now){
         busy=true;
-        const mode=gameMode,needed=scan.open||isDual()||earth.active()?2:1;
+        const mode=gameMode,needed=handCount();
         try{
           if(!model.capture&&needed!==count){
             await model.setOptions({numHands:needed});count=needed;
@@ -3565,6 +3789,13 @@ function handFilter(){
           const stamp=performance.now();
           const hands=confirmedHands(detected,stamp,video.videoWidth/video.videoHeight);
           if(scan.open){readScan(hands,stamp);return}
+          if(taskPreview.open)drawTaskHands(hands,video.videoWidth/video.videoHeight);
+          if(taskPreview.open&&previewZoomPair(hands,video.videoWidth/video.videoHeight)){
+            resetRedHold();
+            if(pos)clearHand();
+            drawHand(hands[0],hands[1]);
+            return;
+          }
           if(redGesture(hands,stamp,video.videoWidth/video.videoHeight))return;
           if(earth.pair(hands,stamp,video.videoWidth/video.videoHeight)){
             if(pos)clearHand();
@@ -3572,17 +3803,25 @@ function handFilter(){
           }else if(!trackPair(hands,stamp))update(hands[0],stamp);
         }catch(error){
           if(id===generation){console.warn(error);stop('Tracking interrupted. Enable to retry.')}
-        }finally{busy=false}
+        }finally{
+          busy=false;
+          // If inference ran past the next frame, sample the newest image immediately.
+          if(pendingFrame&&id===generation)sampleCamera(performance.now());
+        }
       }
-      function step(now){
-        if(id!==generation)return;
+      function sampleCamera(now){
+        pendingFrame=false;
         // Prefer a decoded-frame counter, with a timed fallback for hidden video.
         const decoded=video.getVideoPlaybackQuality?.().totalVideoFrames;
         const fresh=decoded?decoded!==videoFrame||now-last>80:now-last>=28;
-        if(!busy&&fresh&&video.readyState>=2&&video.currentTime!==time){
-          videoFrame=decoded;time=video.currentTime;last=now;
-          detect(now);
-        }
+        if(!fresh||video.readyState<2||video.currentTime===time||now<=last)return;
+        if(busy){pendingFrame=true;return}
+        videoFrame=decoded;time=video.currentTime;last=now;
+        detect(now);
+      }
+      function step(now){
+        if(id!==generation)return;
+        sampleCamera(now);
         if(enabled){moveCursor(now);frame=requestAnimationFrame(step)}
       }
       frame=requestAnimationFrame(step);
@@ -3607,7 +3846,6 @@ function handFilter(){
 
 const orbitObserver=new ResizeObserver(drawOrbit);
 orbitObserver.observe(stage);
-orbitObserver.observe($('#music-view'));
 graduations();settle(Date.now());settings();route();save();
 syncVisibility();
 const releaseNotes=$('#release-notes'),releaseKey='orbit.release.1.2';
@@ -3637,45 +3875,13 @@ if(document.hidden){
   const defaultCity=zone==='Asia/Ho_Chi_Minh'?'Ho Chi Minh City':zone.includes('/')&&!zone.startsWith('Etc/')?zone.split('/').pop().replaceAll('_',' '):'';
   const storageKey='daily.forecast.2';
   let place,report,request=0,search=0,updated=0,refreshTimer;
-    const batteryDial=$('#battery'),airDial=$('#air'),airPanel=$('#air-details');
+  const airDial=$('#air'),airPanel=$('#air-details');
   function gauge(dial,value,label,percent,available){
     put(dial.querySelector('b'),value);
     put(dial.querySelector('span'),label);
     dial.classList.toggle('unavailable',!available);
     dial.querySelector('.reading').style.strokeDashoffset=100-clamp(percent,0,100);
   }
-  let battery,connecting=false;
-  function paintBattery(){
-    const level=battery?.level;
-    const ok=Number.isFinite(level)&&level>=0&&level<=1;
-    const pct=ok?Math.round(level*100):0;
-    const charging=ok&&battery.charging===true;
-    const low=ok&&!charging&&level<=.2;
-    const label=!ok?'N/A':charging?(level===1?'FULL':'CHARGING'):low?'LOW':'ON BAT';
-    gauge(batteryDial,ok?pct+'%':'--%',label,pct,ok);
-    batteryDial.classList.toggle('low-power',low);
-    batteryDial.classList.toggle('charging',charging);
-    const description=ok?'Battery '+pct+'%, '+(charging?(level===1?'fully charged':'charging'):'on battery power'):
-      'Battery unavailable. This browser did not provide a battery reading.';
-    batteryDial.setAttribute('aria-label',description);
-    batteryDial.title=description;
-  }
-  async function connectBattery(){
-    if(document.hidden||connecting)return;
-    if(battery||typeof navigator.getBattery!=='function'){paintBattery();return}
-    connecting=true;
-    try{
-      battery=await navigator.getBattery();
-      battery.addEventListener('levelchange',paintBattery);
-      battery.addEventListener('chargingchange',paintBattery);
-    }catch{battery=null}
-    finally{connecting=false;paintBattery()}
-  }
-  window.addEventListener('pageshow',connectBattery);
-  window.addEventListener('focus',connectBattery);
-  document.addEventListener('visibilitychange',connectBattery);
-  setInterval(()=>{if(battery&&!document.hidden)paintBattery()},30000);
-  connectBattery();
   const airInterval=20*60*1000;
   let airKey='',airVersion=0,airNext=0,airTimer,airBusy=false;
   function paintAir(data){
