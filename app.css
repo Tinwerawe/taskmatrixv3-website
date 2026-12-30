@@ -954,7 +954,8 @@ body.expanded #quick{display:none}
 #space div{position:absolute;inset:-8%;background:center/cover no-repeat;animation:deep-drift 76s linear infinite paused;transform-origin:center;backface-visibility:hidden}
 #space div:first-child{opacity:.85}
 #space div+div{inset:-12%;background-image:url(stars.png);animation-name:near-drift}
-#space.drift div{animation-play-state:running;will-change:transform}
+#space div{will-change:transform}
+#space.drift div{animation-play-state:running}
 #space::after{content:"";position:absolute;inset:0;background:radial-gradient(ellipse 42% 63%,#000b,transparent 92%),linear-gradient(#0003,transparent 26% 73%,#0003)}
 .red #space::after{background:#8c0000;mix-blend-mode:multiply}
 body[data-view=tasks] #space{opacity:calc(.17 * var(--sky-opacity))}
@@ -1911,7 +1912,10 @@ body[data-view=map] #space{opacity:calc(.48 * var(--sky-opacity))}
 #task-orb span{font-size:clamp(7px,8cqi,12px);letter-spacing:.06em}
 #task-orb:is(:hover,:focus-visible) svg{stroke:var(--bright)}
 #stage.compact #task-orb{display:flex;--sat:60px;left:10px;top:6px;margin:0;z-index:3}
-#task-preview[open]{animation:none;display:flex;flex-direction:column;gap:18px}
+/* Keep backdrop sampling stationary while the glass panel scales. */
+:root:not(.red) body #task-preview[open]{-webkit-backdrop-filter:none;backdrop-filter:none}
+#task-preview::backdrop{backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px)}
+#task-preview[open]{will-change:transform,opacity;animation:none;display:flex;flex-direction:column;gap:18px}
 /* Only the list scrolls here. Keep the header on the same glass surface. */
 #task-preview .section-line{margin:0;flex:none}
 #task-preview .section-line .icon-btn{margin:0;flex:none}

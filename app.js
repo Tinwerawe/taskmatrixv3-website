@@ -1530,19 +1530,22 @@ function paintPreview(done,total){
     return row;
   }));
 }
+const entryPinch=.50,entryHold=.68;
+let spreadSeen=0,spreadReady=false;
 function resetSpread(){
   spreadStart=null;
+  spreadSeen=0;
+  spreadReady=false;
   taskPreview.style.removeProperty('--spread');
 }
-function previewStatus(ready){
-  if(gestureHint.classList.contains('waiting')===!ready)return;
-  gestureHint.classList.toggle('waiting',!ready);
-  put(gestureHint.querySelector('span'),ready?'Pinch with both hands, then spread apart':'Show both open hands');
+function previewStatus(message){
+  gestureHint.classList.toggle('waiting',!message);
+  put(gestureHint.querySelector('span'),message||'Show both hands');
 }
 const taskHands=$('#task-hands');
 function previewInput(){
   taskHands.width=0;
-  previewStatus(false);
+  previewStatus();
   resetSpread();
   previewOpen.hidden=!$('#hand-bar').hidden;
   gestureHint.hidden=!previewOpen.hidden;
@@ -1632,18 +1635,40 @@ function enterPreview(){
   previewFlight.oncancel=()=>{if(location.hash!=='#'+previewTarget)enteringPreview=false};
 }
 previewOpen.onclick=enterPreview;
-function previewZoomPair(hands,aspect){
+function previewZoomPair(hands,aspect,now){
   if(enteringPreview)return true;
-  previewStatus(hands.length>=2);
-  if(hands.length<2){resetSpread();return false}
+  // Preserve progress during a brief occlusion. Never advance from stale landmarks.
+  if(spreadStart!=null&&now-spreadSeen>220)resetSpread();
+  if(hands.length<2){
+    if(spreadStart!=null){spreadReady=false;return true}
+    previewStatus();
+    return false;
+  }
   const distance=(a,b)=>Math.hypot((a.x-b.x)*aspect,a.y-b.y);
-  const pinched=h=>distance(h[4],h[8])<Math.max(.025,distance(h[5],h[17]),distance(h[0],h[9])*.78)*(spreadStart==null?.42:.58);
-  if(!hands.every(pinched)){resetSpread();return true}
+  const palm=h=>Math.max(.025,distance(h[5],h[17]),distance(h[0],h[9])*.78);
+  const gaps=hands.map(h=>distance(h[4],h[8])/palm(h));
+  const held=gaps.filter(gap=>gap<(spreadStart==null?entryPinch:entryHold)).length;
+  if(held<2){
+    spreadReady=false;
+    if(spreadStart!=null&&now-spreadSeen<140)return true;
+    resetSpread();
+    previewStatus(held?'Pinch with your other hand':'Pinch both hands, then spread apart');
+    return true;
+  }
   const span=distance(hands[0][9],hands[1][9]);
-  if(spreadStart==null)spreadStart=span;
-  const progress=clamp((span-spreadStart)/clamp(spreadStart*.35,.075,.16),0,1);
+  if(spreadStart==null){
+    // Scale the movement to palm size, so distant users can make a smaller gesture.
+    const travel=clamp((palm(hands[0])+palm(hands[1]))*.26,.048,.095);
+    spreadStart={span,travel};
+  }
+  spreadSeen=now;
+  spreadStart.span=Math.min(spreadStart.span,span);
+  const progress=clamp((span-spreadStart.span)/spreadStart.travel,0,1);
+  previewStatus('Keep pinching and spread apart');
   taskPreview.style.setProperty('--spread',progress);
-  if(progress>=1){cue('task-zoom');enterPreview()}
+  // A single noisy position cannot trigger navigation.
+  if(spreadReady&&progress>=.9){cue('task-zoom');enterPreview()}
+  spreadReady=progress>=1;
   return true;
 }
 function route(event){
@@ -2256,7 +2281,7 @@ const earth=(()=>{
   function sync(){
     cancelAnimationFrame(frame);frame=0;clearTimeout(settle);settle=0;
     touches.clear();grab=previous=null;two=false;
-    if(!visible()){canvas.width=canvas.height=1;glass=null;glassKey=lastMapPaint='';return}
+    if(!visible()){releasePainter();canvas.width=canvas.height=1;glass=null;glassKey=lastMapPaint='';return}
     hint();
     if(countries)request();
     else requestAnimationFrame(()=>{if(visible())load()});
@@ -2288,15 +2313,18 @@ const earth=(()=>{
   }
   // Lighting is fixed in camera space. Reuse it as the geography rotates.
   let glassKey='',glass;
-  function drawGlass(w,h,ratio,red,fast){
+  function drawGlass(w,h,ratio,red){
     const key=[canvas.width,canvas.height,radius,red,ratio].join(':');
     if(key===glassKey){c.drawImage(glass,0,0,w,h);return}
-    const g=fast?c:(glass??=document.createElement('canvas')).getContext('2d');
-    if(!fast){
-      glass.width=canvas.width;glass.height=canvas.height;
-      g.setTransform(ratio,0,0,ratio,0,0);
-      glassKey=key;
-    }
+    // Only the lighting texture is scaled. Borders and labels keep full resolution.
+    glass??=document.createElement('canvas');
+    const scale=Math.min(1,Math.sqrt(800000/(w*h)));
+    const tw=Math.max(1,Math.round(w*scale)),th=Math.max(1,Math.round(h*scale));
+    if(glass.width!==tw||glass.height!==th){glass.width=tw;glass.height=th}
+    const g=glass.getContext('2d');
+    g.setTransform(tw/w,0,0,th/h,0,0);
+    g.clearRect(0,0,w,h);
+    glassKey=key;
     const ice=red?'#ff0000':'#d0eaff',white=red?'#ff0000':'#ffffff',blue=red?'#bd0000':'#689ed4';
     g.save();
     g.translate(cx,cy);g.scale(radius,radius);
@@ -2338,7 +2366,7 @@ const earth=(()=>{
     reflection(-.46,.45,.13,.207,'aa');g.restore();
     glow(tx,ty,.21,.15,lightAngle+1.57,[[0,white+'ff'],[.16,white+'a7'],[1,ice+'00']]);
     g.restore();
-    if(!fast)c.drawImage(glass,0,0,w,h);
+    c.drawImage(glass,0,0,w,h);
   }
   // Rotate cached unit vectors while moving. Keep the full geographic
   // projection for picking, labels and the final stationary image.
@@ -2383,7 +2411,74 @@ const earth=(()=>{
       }
     }
   }
-  let lastMapPaint='';
+  function strokeBorders(w,h,fast,ink){
+    c.beginPath();
+    borders(w,h,fast);
+    const line=Math.min(1.3,.78+zoom*.07);
+    if(!fast){
+      c.strokeStyle='#00000088';c.lineWidth=line+1.45;c.stroke();
+    }
+    const light=c.createLinearGradient(cx-radius*.7,cy-radius*.7,cx+radius*.7,cy+radius*.7);
+    light.addColorStop(0,ink+'ff');light.addColorStop(.51,ink+'dd');light.addColorStop(.88,ink+'86');light.addColorStop(1,ink+'da');
+    c.strokeStyle=light;c.lineWidth=line;c.stroke();
+    if(selected){
+      c.beginPath();borders(w,h,fast,true);
+      c.strokeStyle=ink;c.lineWidth=1.8;c.shadowColor=ink;c.shadowBlur=fast?0:3;c.stroke();
+    }
+  }
+  // Draw the final, high-density outlines independently of the cursor and door.
+  // Only one image can be in flight. Drop it if the camera has since moved.
+  function borderWorker(){
+    self.onmessage=({data})=>{
+      if(data.countries){countries=data.countries;return}
+      const {key,w,h,ratio,ink,index}=data;
+      ({lon,lat,zoom,cx,cy,radius}=data);
+      selected=countries[index];
+      const surface=new OffscreenCanvas(Math.round(w*ratio),Math.round(h*ratio));
+      c=surface.getContext('2d');
+      c.setTransform(ratio,0,0,ratio,0,0);
+      c.lineJoin='round';
+      strokeBorders(w,h,false,ink);
+      const image=surface.transferToImageBitmap();
+      self.postMessage({key,image},[image]);
+    };
+  }
+  let lastMapPaint='',detailKey='',detailImage,painter,painting=false,paintFailed=false;
+  function releasePainter(){
+    painter?.terminate();painter=null;painting=false;
+    detailImage?.close();detailImage=null;detailKey='';
+  }
+  function paintFallback(){
+    releasePainter();paintFailed=true;lastMapPaint='';request();
+  }
+  function requestDetail(key,w,h,ratio,ink){
+    if(paintFailed||!window.Worker||!window.OffscreenCanvas)return false;
+    try{
+      if(!painter){
+        const source=['let countries,selected,lon,lat,zoom,cx,cy,radius,c;',
+          borders.toString(),strokeBorders.toString(),'('+borderWorker.toString()+')();'];
+        const url=URL.createObjectURL(new Blob(source,{type:'text/javascript'}));
+        try{painter=new Worker(url)}finally{URL.revokeObjectURL(url)}
+        painter.onerror=e=>{e.preventDefault();paintFallback()};
+        painter.onmessage=({data})=>{
+          painting=false;
+          if(!visible()||data.key!==lastMapPaint){
+            data.image.close();
+            if(visible()&&!settle&&!lastDraw){lastMapPaint='';request()}
+            return;
+          }
+          detailImage?.close();detailImage=data.image;detailKey=data.key;
+          lastMapPaint='';request();
+        };
+        painter.postMessage({countries:countries.map(({fine})=>({fine}))});
+      }
+      if(!painting&&detailKey!==key){
+        painting=true;
+        painter.postMessage({key,w,h,ratio,ink,index:countries.indexOf(selected),lon,lat,zoom,cx,cy,radius});
+      }
+      return true;
+    }catch{paintFallback();return false}
+  }
   function draw(fast){
     const w=canvas.clientWidth,h=canvas.clientHeight;
     if(!w||!h)return;
@@ -2401,22 +2496,16 @@ const earth=(()=>{
     const clearance=h<=340?48:clamp(h*.03,8,24)+58;
     cx=w/2;cy=h/2;radius=Math.min(w*.425,h*.419,Math.max(h*.22,cy-clearance))*zoom;
     projection.translate([cx,cy]).rotate([-lon,-lat]).scale(radius).clipExtent([[0,0],[w,h]]);
-    drawGlass(w,h,ratio,red,fast);
+    drawGlass(w,h,ratio,red);
     c.save();c.beginPath();c.arc(cx,cy,radius,0,Math.PI*2);c.clip();
     c.lineJoin='round';
     c.beginPath();path(grid);c.strokeStyle=ink+'29';c.lineWidth=.55;c.stroke();
-    c.beginPath();
-    borders(w,h,fast);
-    const line=Math.min(1.3,.78+zoom*.07);
-    if(!fast){
-      c.strokeStyle='#00000088';c.lineWidth=line+1.45;c.stroke();
-    }
-    const light=c.createLinearGradient(cx-radius*.7,cy-radius*.7,cx+radius*.7,cy+radius*.7);
-    light.addColorStop(0,ink+'ff');light.addColorStop(.51,ink+'dd');light.addColorStop(.88,ink+'86');light.addColorStop(1,ink+'da');
-    c.strokeStyle=light;c.lineWidth=line;c.stroke();
-    if(selected){
-      c.beginPath();borders(w,h,fast,true);
-      c.strokeStyle=ink;c.lineWidth=1.8;c.shadowColor=ink;c.shadowBlur=fast?0:3;c.stroke();
+    if(fast||!requestDetail(key,w,h,ratio,ink)){
+      strokeBorders(w,h,fast,ink);
+    }else if(detailKey===key){
+      c.drawImage(detailImage,0,0,w,h);
+    }else{
+      strokeBorders(w,h,true,ink);
     }
     c.restore();
     c.beginPath();c.arc(cx,cy,radius,0,Math.PI*2);c.strokeStyle=ink+'ce';c.lineWidth=1;c.stroke();
@@ -2837,7 +2926,11 @@ const handControl=(()=>{
         if(cost<best&&d<(t.locked ? .97 : .58)&&change<(t.locked ? .49 : .28)){match=i;best=cost}
       });
       const prior=match<0?null:available.splice(match,1)[0];
-      if(!prior?.locked&&!palm)continue;
+      // In entry previews a second hand may arrive already pinched. Retain
+      // the palm geometry checks and multi-frame confirmation in that pose.
+      const joining=taskPreview.open&&distance(points[4],points[8])<size*entryPinch&&
+        extended>=2&&knuckles&&area>size*size*.28&&spread>size*.35&&spread<size*2.6;
+      if(!prior?.locked&&!palm&&!joining)continue;
       const start=prior?.start??now,hits=(prior?.hits||0)+1;
       const locked=prior?.locked||(hits>=4&&now-start>=120);
       const track={center,size,time:now,start,hits,locked};
@@ -2975,15 +3068,25 @@ const handControl=(()=>{
       pendingWorker=cancel;
       worker.postMessage({assets:trackingAssets(),count});
       try{await ready}finally{if(pendingWorker===cancel)pendingWorker=null}
+      let direct=typeof VideoFrame==='function';
       return {
         close:cancel,
         async capture(time,count){
-          const image=await createImageBitmap(video);
+          let image;
+          if(direct){
+            try{image=new VideoFrame(video)}catch{direct=false}
+          }
+          if(!direct)image=await createImageBitmap(video);
           if(tracker!==this){image.close();return []}
           return new Promise((resolve,reject)=>{
             fail=reject;
             worker.onmessage=({data})=>data.error?reject(Error(data.error)):resolve(data.hands);
             worker.postMessage({image,time,count},[image]);
+          }).catch(error=>{
+            if(!direct||tracker!==this)throw error;
+            // Older graphics backends can require ImageBitmap input.
+            direct=false;
+            return this.capture(time+.001,count);
           });
         }
       };
@@ -3309,7 +3412,7 @@ function handFilter(){
     const speed=Math.hypot(dx,dy)*gain*1000/dt;
     const sweep=clamp((speed-.23)/.95,0,1);
     const ease=sweep*sweep*(3-2*sweep);
-    const follow=1-Math.exp(-dt/(42-33*ease));
+    const follow=1-Math.exp(-dt/(34-25*ease));
     const travel=follow*gain*(1+1.12*ease)*((state.prefs.handDps??100)/100);
     const x=clamp(r.x+dx*travel,0,1),y=clamp(r.y+dy*travel,0,1);
     reach={u:r.u+dx*follow,v:r.v+dy*follow,x,y,gain,time:now};
@@ -3342,8 +3445,8 @@ function handFilter(){
     // Strong damping at rest, low latency during a sweep or a deliberate correction.
     const motion=Math.max(0,speed-.075)+Math.max(0,error-4)*.025;
     // Let a small correction settle without a long, slow drift into the target.
-    const correction=clamp((error-1.35)/2.5,0,1);
-    const gain=1-Math.exp(-dt*(.0038+correction*.027+Math.min(.14,motion*.15)));
+    const correction=clamp((error-1.15)/2.1,0,1);
+    const gain=1-Math.exp(-dt*(.0038+correction*.036+Math.min(.14,motion*.15)));
     anchor.x+=(x-anchor.x)*gain;anchor.y+=(y-anchor.y)*gain;
     width+=(palm-width)*(1-Math.exp(-dt/130));
     // Bridge camera frames only during deliberate travel. Limit the lead near a stop.
@@ -3385,7 +3488,7 @@ function handFilter(){
       const xy=xs.map((x,i)=>[cx+(x-mx)*scale,cy+(ys[i]-my)*scale]);
       const distance=(i,j)=>Math.hypot(xs[i]-xs[j],ys[i]-ys[j]);
       const palm=Math.max(.025,distance(5,17),distance(0,9)*.78);
-      const pinch=distance(4,8)<palm*(spreadStart==null?.42:.58);
+      const pinch=distance(4,8)<palm*(spreadStart==null?entryPinch:entryHold);
       c.globalAlpha=.12;
       c.beginPath();
       for(const i of [0,1,2,5,9,13,17])c.lineTo(...xy[i]);
@@ -3471,13 +3574,15 @@ function handFilter(){
   }
   function drawHand(points,second){
     const aspect=video.videoWidth/video.videoHeight;
-    if(!monitor.hidden&&monitor.dataset.aspect!==String(aspect)){
+    const monitorVisible=!monitor.hidden&&!taskPreview.open&&view!=='map';
+    if(!monitorVisible&&!gameMode&&!$('#settings').open)return;
+    if(monitorVisible&&monitor.dataset.aspect!==String(aspect)){
       monitor.dataset.aspect=aspect;
       monitor.querySelector('.hand-lens').style.aspectRatio=String(aspect);
     }
     if(gameMode)drawLive([points,second].filter(Boolean),aspect);
     for(const canvas of [mini,screen]){
-      if(canvas===mini?!$('#settings').open:monitor.hidden)continue;
+      if(canvas===mini?!$('#settings').open:!monitorVisible)continue;
       const ratio=Math.min(devicePixelRatio,2);
       const w=Math.round(canvas.clientWidth*ratio),h=Math.round(canvas.clientHeight*ratio);
       if(!w||!h)continue;
@@ -3521,7 +3626,7 @@ function handFilter(){
         c.beginPath();c.arc(...xy(i),ratio*(tip?3.6:1.8),0,Math.PI*2);c.fill();c.stroke();
       });
     }
-    if(!monitor.hidden){
+    if(monitorVisible){
       monitor.classList.toggle('locked',!!points);
       put(monitor.querySelector('p'),second?'2 hands':!points?'Searching':closed?(dragging?'Holding':'Pinching'):'1 hand');
     }
@@ -3547,7 +3652,7 @@ function handFilter(){
       host.append(cursor);
       cursorHost=host;
     }
-    cursor.hidden=false;
+    if(cursor.hidden)cursor.hidden=false;
     if(cursor.showPopover&&!cursor.matches(':popover-open')){
       cursor.popover='manual';
       cursor.showPopover();
@@ -3667,7 +3772,7 @@ function handFilter(){
     if(t?.type==='range')adjustHold();
     closed=true;armed=false;holding=opened=0;lastInput=Date.now();
   }
-  let lastMotion,hitX,hitY,hitTime=-Infinity;
+  let lastMotion,hitX,hitY,hitTime=-Infinity,cadence=34;
   function moveCursor(now){
     const dt=clamp(now-prevFrame,1,48);prevFrame=now;
     if(!pos||!goal)return;
@@ -3678,11 +3783,12 @@ function handFilter(){
     if((!press&&!holding)||(dragging&&!opened&&!press.back)){
       const age=Math.max(0,now-lastSeen);
       const vx=goal.vx||0,vy=goal.vy||0;
-      const lead=press?0:Math.min(age,22,12/Math.max(.01,Math.hypot(vx,vy)));
+      // Interpolate across measured camera intervals, with a bounded lead.
+      const lead=press?0:Math.min(age+6,cadence*.92,22/Math.max(.01,Math.hypot(vx,vy)));
       const dx=clamp(goal.x+vx*lead,5,innerWidth-5)-pos.x;
       const dy=clamp(goal.y+vy*lead,5,innerHeight-5)-pos.y;
       const delta=Math.hypot(dx,dy);
-      const mix=1-Math.exp(-dt/clamp(20-delta*.25,12,20));
+      const mix=1-Math.exp(-dt/clamp(14+cadence*.13-delta*.16,10,22));
       if(delta>.65){pos.x+=dx*mix;pos.y+=dy*mix}
       if(!lastMotion||Math.hypot(pos.x-lastMotion.x,pos.y-lastMotion.y)>24){
         lastMotion={...pos};lastInput=Date.now();
@@ -3690,12 +3796,16 @@ function handFilter(){
     }
     if(gameMode==="catch")movePaddle(pos.x);
     // Read hit geometry before moving the cursor to avoid forcing a second layout.
-    const under=document.elementFromPoint(pos.x,pos.y);
-    const panel=under?.closest('dialog[open]');
     const check=!press&&(Math.hypot(pos.x-hitX,pos.y-hitY)>=1.5||now-hitTime>=65||hover&&!hover.isConnected);
-    const target=check?hitAt(pos.x,pos.y,under):null;
-    placeCursor(panel);
-    cursor.classList.toggle('back-hint',!!panel&&outside(panel,pos.x,pos.y)&&!flight);
+    let target;
+    if(check||cursor.hidden||cursorHost?.open===false){
+      const under=document.elementFromPoint(pos.x,pos.y);
+      const panel=under?.closest('dialog[open]');
+      if(check)target=hitAt(pos.x,pos.y,under);
+      const closeHint=!!panel&&outside(panel,pos.x,pos.y)&&!flight;
+      placeCursor(panel);
+      cursor.classList.toggle('back-hint',closeHint);
+    }
     cursor.classList.toggle('flip-hint',pos.x>innerWidth-(palmHold?.ready ? 220 : 100));
     cursor.style.transform='translate3d('+(pos.x-14)+'px,'+(pos.y-14)+'px,0) scale('+reachScale+')';
     cursor.classList.toggle('closed',closed);
@@ -3727,6 +3837,7 @@ function handFilter(){
     const x=5+reach.x*(innerWidth-10),y=5+reach.y*(innerHeight-10);
     const sample=filter.sample(x,y,palm,now,Math.hypot(innerWidth,innerHeight));
     if(!sample){holding=opened=0;return}
+    if(now>lastSeen&&now-lastSeen<110)cadence+=.24*(clamp(now-lastSeen,16,66)-cadence);
     lastSeen=now;
     goal=sample;
     if(!pos)pos={x,y};
@@ -3742,7 +3853,7 @@ function handFilter(){
         if(!enabled)return;
         armed=true;
       }
-    }else if(gap<.36&&armed){
+    }else if(armed&&gap<((hover===taskOrb||hover===mapTab)?.46:.36)){
       opened=0;
       if(!holding){holding=now;candidate=hover}
       else if(now-holding>=16)begin(now);
@@ -3750,9 +3861,9 @@ function handFilter(){
     put(info,palmHold?.ready?'Make a fist to toggle Red Mode':closed?'Holding · Release to click':'Tracking · Pinch to click · Shift + H to stop');
   }
 
-  // Keep the second hand available through the Today → preview transition.
+  // The cursor needs one palm. Request both on scan, preview, globe or dual games.
   function handCount(){
-    return taskPreview.open||scan.open||isDual()||earth.active()||(!gameMode&&view==='orbit')?2:1;
+    return taskPreview.open||scan.open||!monitor.hidden||isDual()||earth.active()?2:1;
   }
   async function start(){
     if(!navigator.mediaDevices?.getUserMedia||!window.DecompressionStream){
@@ -3768,7 +3879,7 @@ function handFilter(){
     enabled=true;bar.hidden=off.hidden=false;put(toggle,'Stop');toggle.setAttribute('aria-pressed','true');
     put(info,'Allow camera access in your browser to begin.');
     try{
-      const camera=navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:'user',width:{ideal:960},height:{ideal:720},frameRate:{ideal:30,max:30}}});
+      const camera=navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:'user',width:{ideal:640},height:{ideal:480},frameRate:{ideal:30,max:30}}});
       let count=handCount();
       // Prepare the local model while camera permission and playback settle.
       const preparing=openTracker(count).then(model=>{
@@ -3803,7 +3914,7 @@ function handFilter(){
           const hands=confirmedHands(detected,stamp,video.videoWidth/video.videoHeight);
           if(scan.open){readScan(hands,stamp);return}
           if(taskPreview.open)drawTaskHands(hands,video.videoWidth/video.videoHeight);
-          if(taskPreview.open&&previewZoomPair(hands,video.videoWidth/video.videoHeight)){
+          if(taskPreview.open&&previewZoomPair(hands,video.videoWidth/video.videoHeight,stamp)){
             resetRedHold();
             if(pos)clearHand();
             drawHand(hands[0],hands[1]);
