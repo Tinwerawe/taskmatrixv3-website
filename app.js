@@ -125,9 +125,15 @@ function nextLabel(plan,now=Date.now()){
     new Date(due).toLocaleDateString('en',{weekday:'short',month:'short',day:'numeric'});
   return 'Next · '+day+(plan.at?' at '+localTime(plan.at):'');
 }
+let storageReadable=true;
 function read(){
-  try{return JSON.parse(localStorage.getItem(key)||localStorage.getItem('orbit-circle-checklist.v1')||'null')}
-  catch{$('#nosave').hidden=false;return null}
+  try{
+    const value=JSON.parse(localStorage.getItem(key)||localStorage.getItem('orbit-circle-checklist.v1')||'null');
+    if(value!==null&&!Array.isArray(value.tasks))throw Error('Invalid checklist');
+    storageReadable=true;
+    return value;
+  }
+  catch{storageReadable=false;$('#nosave').hidden=false;return null}
 }
 function load(raw){
   const now=Date.now();
@@ -135,28 +141,33 @@ function load(raw){
   const prefs={galaxy:true,transparency:20,volume:45,moving:!motionPref.matches,speed:180,twentyfour:true,sounds:true,...raw?.prefs};
   prefs.transparency=Number.isFinite(prefs.transparency)?clamp(Math.round(prefs.transparency),0,100):20;
   prefs.volume=Number.isFinite(prefs.volume)?clamp(Math.round(prefs.volume),1,100):45;
+  prefs.speed=[120,180,300].includes(Number(prefs.speed))?Number(prefs.speed):180;
+  prefs.handDps=Number.isFinite(prefs.handDps)?clamp(prefs.handDps,50,200):100;
   delete prefs.daily;
   const schedules=Array.isArray(raw?.schedules)?raw.schedules.filter(p=>p?.id&&typeof p.name==='string'&&Array.isArray(p.days))
-    .map(p=>({...p,days:week.filter(n=>p.days.map(Number).includes(n)),at:timeRE.test(p.at)?p.at:''})).filter(p=>p.days.length):[];
+    .map(p=>({...p,durationMin:clamp(Math.round(Number(p.durationMin)||25),1,240),
+      icon:choices.includes(p.icon)?p.icon:matchIcon(p.name),notes:typeof p.notes==='string'?p.notes:'',
+      days:week.filter(n=>p.days.map(Number).includes(n)),at:timeRE.test(p.at)?p.at:''})).filter(p=>p.days.length):[];
   // One persisted occurrence per schedule and local day. Keep a completed
   // copy in preference to a duplicate pending copy after storage recovery.
   const unique=new Map();
   for(const task of tasks){
-    if(!task?.name)continue;
+    if(typeof task?.name!=='string'||!task.name.trim())continue;
     const id=task.scheduleId?'plan:'+task.scheduleId:task.id?'task:'+task.id:Symbol();
     const previous=unique.get(id);
     if(!previous||task.done||(!previous.done&&task.running))unique.set(id,task);
   }
   return {
     day:raw?.day||stamp(),prefs,schedules,
-    history:Array.isArray(raw?.history)?raw.history:[],
+    history:Array.isArray(raw?.history)?raw.history.filter(row=>typeof row?.day==='string'&&Number.isFinite(row.ms)):[],
     tasks:[...unique.values()].filter(t=>t&&typeof t.name==='string'&&t.name.trim()).map((t,i)=>{
       const min=clamp(Math.round(Number(t.durationMin)||25),1,240);
-      const endAt=Number(t.endAt)||0;
+      const endAt=Number.isFinite(new Date(Number(t.endAt)).getTime())?Number(t.endAt):0;
+      const savedMs=Number(t.remainingMs??(t.remainingSec==null?min*60000:t.remainingSec*1000));
       const running=!t.done&&t.running===true&&endAt>0;
       return {id:String(t.id||'task-'+(i+1)),scheduleId:t.scheduleId||null,name:t.name.trim(),durationMin:min,
         notes:typeof t.notes==='string'?t.notes:'',pinned:!!t.pinned,icon:choices.includes(t.icon)?t.icon:matchIcon(t.name),
-        remainingMs:t.done?0:clamp(t.remainingMs??((t.remainingSec||min*60)*1000),0,min*60000),
+        remainingMs:t.done?0:clamp(Number.isFinite(savedMs)?savedMs:min*60000,0,min*60000),
         done:!!t.done,running,endAt:running?endAt:0,
         startedAt:running?(Number(t.startedAt)||Math.max(endAt-min*60000,Math.min(now,endAt))):0};
     })
@@ -193,9 +204,18 @@ function loadClip(name,count){
       const controller=new AbortController();
       const timeout=setTimeout(()=>controller.abort(),15000);
       try{
-        const response=await fetch(name+'.bin',{signal:controller.signal,cache:attempt?'reload':'default'});
-        if(!response.ok)throw Error('Audio unavailable');
-        const buffer=await response.arrayBuffer();
+        const embedded=document.getElementById('clip-'+name);
+        let buffer;
+        if(embedded){
+          const raw=atob(embedded.textContent);
+          const bytes=new Uint8Array(raw.length);
+          for(let i=0;i<raw.length;i++)bytes[i]=raw.charCodeAt(i);
+          buffer=bytes.buffer;
+        }else{
+          const response=await fetch(name+'.bin',{signal:controller.signal,cache:attempt?'reload':'default'});
+          if(!response.ok)throw Error('Audio unavailable');
+          buffer=await response.arrayBuffer();
+        }
         if(buffer.byteLength!==clipBytes[name])throw Error('Incomplete audio');
         const length=buffer.byteLength/(2*count);
         foley[name]=Array.from({length:count},(_,i)=>new Int16Array(buffer,i*length*2,length));
@@ -410,7 +430,8 @@ document.addEventListener('visibilitychange',()=>{if(document.hidden)hush()});
       skyCtx.drawImage(img,(b.left-box.left+(b.width-w)/2)*ratio,
         (b.top-box.top+(b.height-h)/2)*ratio,w*ratio,h*ratio);
     }
-    lightField=skyCtx.getImageData(0,0,N,N).data;
+    try{lightField=skyCtx.getImageData(0,0,N,N).data}
+    catch(error){if(error.name!=='SecurityError')throw error}
   }
   function refract(fade){
     const data=normals.data;
@@ -534,6 +555,8 @@ document.addEventListener('click',event=>{
 });
 document.addEventListener('change',event=>{if(event.target.matches('select,input[type="time"]'))cue('tap')});
 function save(){
+  // Never overwrite unreadable user data with the starter tasks.
+  if(!storageReadable)return;
   try{
     const cap=new Date();cap.setDate(cap.getDate()-7);
     state.history=state.history.filter(v=>v.day>=stamp(cap));
@@ -557,6 +580,9 @@ function credit(log,t,until){
   let from=t.startedAt;
   const stop=Math.min(t.endAt,until);
   if(!from||!t.running)return;
+  // History older than a week is already pruned on save.
+  const cutoff=new Date(until);cutoff.setDate(cutoff.getDate()-7);cutoff.setHours(0,0,0,0);
+  from=Math.max(from,cutoff.getTime());
   while(from<stop){
     const day=stamp(from),end=Math.min(stop,nextDay(from));
     const row=log.find(r=>r.day===day&&r.id===t.id);
@@ -707,6 +733,7 @@ function startClock(){
   function ready(){
     if(!starting)return;
     starting=false;
+    queueMicrotask(showReleaseOnce);
     cancelAnimationFrame(frame);
     window.removeEventListener('keydown',ready,true);
     window.removeEventListener('pointerdown',ready,true);
@@ -1537,6 +1564,9 @@ transparency.onchange=()=>{
 };
 function settings(){
   const p=state.prefs;
+  $('#scan-hands').checked=p.scanHands!==false;
+  $('#hand-dps').value=p.handDps??100;
+  put($('#dps-value'),$('#hand-dps').value+'%');
   const side=p.handSide==='right'?'right':'left';
   document.body.dataset.handSide=side;
   for(const button of all('.hand-position button'))button.setAttribute('aria-pressed',String(button.dataset.side===side));
@@ -1561,6 +1591,12 @@ function change(k,v){
   if(k==='sounds'&&v){cue('open');ringTimer.syncSound(true)}
 }
 for(const button of all('.hand-position button'))button.onclick=()=>change('handSide',button.dataset.side);
+$('#scan-hands').onchange=e=>{state.prefs.scanHands=e.target.checked;save()};
+$('#hand-dps').oninput=e=>{
+  state.prefs.handDps=e.target.valueAsNumber;
+  put($('#dps-value'),state.prefs.handDps+'%');
+};
+$('#hand-dps').onchange=()=>save();
 $('#volume').oninput=e=>put($('#level'),e.target.value+'%');
 $('#volume').onchange=e=>{
   state.prefs.volume=e.target.valueAsNumber;
@@ -1781,7 +1817,11 @@ const ringTimer=(()=>{
   const core=$('#core'),track=$('#timer-track'),arc=$('#timer-arc'),point=$('#timer-point');
   const preview=$('#timer-preview'),stop=$('#timer-stop'),storage='orbit.ringDeadline';
   let sweep=15,deadline=0,alarm,minutes=15,pointer=null,bounds,setting=false,hint=false;
-  try{deadline=Number(sessionStorage.getItem(storage))||0}catch{}
+  try{
+    const saved=Number(sessionStorage.getItem(storage));
+    if(Number.isFinite(saved)&&saved>0&&saved<=Date.now()+3600000)deadline=saved;
+    else sessionStorage.removeItem(storage);
+  }catch{}
   function saveDeadline(value){
     deadline=value;
     try{if(value)sessionStorage.setItem(storage,String(value));else sessionStorage.removeItem(storage)}catch{}
@@ -2161,7 +2201,10 @@ const earth=(()=>{
       select.append(fragment);
       for(const country of countries){
         const polygons=country.shape.type==='Polygon'?[country.shape.coordinates]:country.shape.coordinates;
-        country.light={type:'MultiPolygon',coordinates:polygons.map(poly=>poly.map(ring=>{
+        // Open line geometry avoids artificial borders along the clipping horizon.
+        const rings=polygons.flat();
+        country.lines={type:'MultiLineString',coordinates:rings};
+        country.light={type:'MultiLineString',coordinates:rings.map(ring=>{
           if(ring.length<12)return ring;
           const out=[ring[0]];
           for(let i=1;i<ring.length-1;i++){
@@ -2169,14 +2212,8 @@ const earth=(()=>{
             if(Math.abs(p[0]-x)+Math.abs(p[1]-y)>.46)out.push(p);
           }
           out.push(ring[0]);
-          if(out.length<4)return ring;
-          // D3 uses spherical winding to decide which side is land. A reversed
-          // or collapsed island would otherwise paint the rest of the globe.
-          const area=points=>d3.geoArea({type:'Polygon',coordinates:[points]});
-          const before=area(ring),after=area(out),sphere=4*Math.PI;
-          const fraction=Math.min(after,sphere-after)/Math.min(before,sphere-before);
-          return (before>2*Math.PI)===(after>2*Math.PI)&&fraction>.65&&fraction<1.35?out:ring;
-        }))};
+          return out.length<4?ring:out;
+        })};
       }
       request();
     };
@@ -2186,17 +2223,86 @@ const earth=(()=>{
   function sync(){
     cancelAnimationFrame(frame);frame=0;clearTimeout(settle);settle=0;
     touches.clear();grab=previous=null;two=false;
-    if(!visible()){canvas.width=canvas.height=1;return}
+    if(!visible()){canvas.width=canvas.height=1;glass=null;glassKey='';return}
     hint();
     if(countries)request();
     else requestAnimationFrame(()=>{if(visible())load()});
   }
+  let aimLon=lon,aimLat=lat,aimZoom=zoom,lastDraw=0;
   function request(moving=false){
     if(!visible()||!countries)return;
     if(moving){
       clearTimeout(settle);settle=setTimeout(()=>{settle=0;request()},160);
     }
-    if(!frame)frame=requestAnimationFrame(()=>{frame=0;if(visible())draw(!!settle)});
+    if(!frame)frame=requestAnimationFrame(advanceMap);
+  }
+  function advanceMap(now){
+    frame=0;
+    if(!visible())return;
+    const dt=lastDraw?clamp(now-lastDraw,1,64):16;
+    const dx=norm(aimLon-lon),dy=aimLat-lat,dz=Math.log(aimZoom/zoom);
+    const moving=!motionPref.matches&&(Math.hypot(dx,dy)*zoom>.04||Math.abs(dz)>.0006);
+    if(moving){
+      const follow=1-Math.exp(-dt/(touches.size?32:51));
+      lon=norm(lon+dx*follow);lat+=dy*follow;
+      zoom*=Math.exp(dz*(1-Math.exp(-dt/63)));
+      lastDraw=now;
+    }else{
+      lon=aimLon;lat=aimLat;zoom=aimZoom;lastDraw=0;
+    }
+    draw(moving||!!settle);
+    if(moving)request();
+  }
+  // Lighting is fixed in camera space. Reuse it as the geography rotates.
+  let glassKey='',glass;
+  function drawGlass(w,h,ratio,red,fast){
+    const key=[canvas.width,canvas.height,radius,red,ratio].join(':');
+    if(key===glassKey){c.drawImage(glass,0,0,w,h);return}
+    const g=fast?c:(glass??=document.createElement('canvas')).getContext('2d');
+    if(!fast){
+      glass.width=canvas.width;glass.height=canvas.height;
+      g.setTransform(ratio,0,0,ratio,0,0);
+      glassKey=key;
+    }
+    const ice=red?'#ff0000':'#d0eaff',white=red?'#ff0000':'#ffffff',blue=red?'#bd0000':'#689ed4';
+    g.save();
+    g.translate(cx,cy);g.scale(radius,radius);
+    function glow(x,y,rx,ry,angle,stops){
+      g.save();g.translate(x,y);g.rotate(angle);g.scale(rx,ry);
+      const grad=g.createRadialGradient(0,0,0,0,0,1);
+      for(const [p,color] of stops)grad.addColorStop(p,color);
+      g.fillStyle=grad;g.fillRect(-1,-1,2,2);g.restore();
+    }
+    const lightAngle=-2.43,tx=Math.cos(lightAngle),ty=Math.sin(lightAngle);
+    const beam=(size,alpha)=>glow(tx*.985,ty*.985,size,size*.65,lightAngle+Math.PI/2,
+      [[0,white+alpha],[.23,ice+'65'],[.58,blue+'22'],[1,blue+'00']]);
+    if(zoom<2){
+      glow(0,0,1.17,1.17,0,[[0,ice+'00'],[.84,ice+'53'],[.88,blue+'1b'],[1,blue+'00']]);
+      beam(.81,'ef');beam(.24,'ff');
+      glow(tx,ty,.59,.012,0,[[0,white+'d0'],[.25,ice+'42'],[1,blue+'00']]);
+    }
+    g.beginPath();g.arc(0,0,1,0,Math.PI*2);
+    g.fillStyle=red?'#0b0000f5':'#030811f2';g.fill();g.clip();
+    glow(0,0,1,1,0,[[0,blue+'08'],[.63,blue+'11'],[.83,blue+'24'],[.925,ice+'44'],
+      [.953,blue+'29'],[.978,'#0000007a'],[.988,ice+'39'],[1,white+'d4']]);
+    glow(tx,ty,.98,.72,lightAngle+Math.PI/2,[[0,white+'ed'],[.14,ice+'7a'],[.52,blue+'25'],[1,blue+'00']]);
+    glow(.47,.73,.72,.24,-.56,[[0,ice+'30'],[1,blue+'00']]);
+    // A curved softbox reflection and a narrow opposite caustic.
+    function reflection(start,end,inner,outer,opacity){
+      g.save();
+      const grad=g.createLinearGradient(start,0,end,0);
+      for(const [p,a] of [[0,'00'],[.4,opacity],[.62,opacity],[1,'00']])grad.addColorStop(p,white+a);
+      g.fillStyle=grad;g.beginPath();
+      g.moveTo(start,0);g.quadraticCurveTo((start+end)/2,outer,end,0);
+      g.quadraticCurveTo((start+end)/2,inner,start,0);g.fill();g.restore();
+    }
+    g.save();g.rotate(-.61);g.translate(0,-.73);
+    reflection(-.56,.51,-.12,-.38,'64');g.restore();
+    g.save();g.rotate(-.6);g.translate(0,.865);
+    reflection(-.46,.45,.13,.207,'aa');g.restore();
+    glow(tx,ty,.21,.15,lightAngle+1.57,[[0,white+'ff'],[.16,white+'a7'],[1,ice+'00']]);
+    g.restore();
+    if(!fast)c.drawImage(glass,0,0,w,h);
   }
   function draw(fast){
     const w=canvas.clientWidth,h=canvas.clientHeight;
@@ -2207,29 +2313,22 @@ const earth=(()=>{
     }
     c.setTransform(ratio,0,0,ratio,0,0);c.clearRect(0,0,w,h);
     const red=document.documentElement.classList.contains('red');
-    const ink=red?'#ff2828':'#edf6ff',sea=red?'#080000':'#080d15';
-    cx=w/2;cy=h/2;radius=Math.min(w*.46,h*.45)*zoom;
+    const ink=red?'#ff0000':'#effaff';
+    cx=w/2;cy=h/2;radius=Math.min(w*.425,h*.419)*zoom;
     projection.translate([cx,cy]).rotate([-lon,-lat]).scale(radius).clipExtent([[0,0],[w,h]]);
-    const disk=()=>{c.beginPath();c.arc(cx,cy,radius,0,Math.PI*2)};
-    c.save();disk();c.fillStyle=sea;
-    if(zoom<2){c.shadowColor=ink+'80';c.shadowBlur=26}
-    c.fill();c.shadowBlur=0;c.shadowColor='transparent';c.clip();
+    drawGlass(w,h,ratio,red,fast);
+    c.save();c.beginPath();c.arc(cx,cy,radius,0,Math.PI*2);c.clip();
     c.lineJoin='round';
-    for(const country of countries){
-      c.beginPath();path(fast?country.light:country.shape);
-      c.fillStyle=red?'#120000':'#475361';
-      c.fill();c.strokeStyle=red?'#da1515':'#b6c7d9';c.lineWidth=.75;c.stroke();
-    }
+    c.beginPath();path(grid);c.strokeStyle=ink+'29';c.lineWidth=.55;c.stroke();
+    c.beginPath();
+    for(const country of countries)path(fast&&zoom<5?country.light:country.lines);
+    c.strokeStyle=ink+'da';c.lineWidth=Math.min(1.35,.76+zoom*.085);c.stroke();
     if(selected){
-      c.beginPath();path(fast?selected.light:selected.shape);
-      c.strokeStyle=ink;c.lineWidth=1.65;c.stroke();
+      c.beginPath();path(selected.lines);
+      c.strokeStyle=ink;c.lineWidth=2;c.shadowColor=ink;c.shadowBlur=6;c.stroke();
     }
-    c.beginPath();path(grid);c.strokeStyle=ink+'35';c.lineWidth=.55;c.stroke();
-    const light=c.createRadialGradient(cx-radius*.31,cy-radius*.38,0,cx,cy,radius);
-    light.addColorStop(0,ink+'25');light.addColorStop(.68,'#00000018');
-    light.addColorStop(.94,'#00000098');light.addColorStop(1,ink+'58');
-    c.fillStyle=light;c.fillRect(0,0,w,h);
-    c.restore();disk();c.strokeStyle=ink+'ae';c.lineWidth=1;c.stroke();
+    c.restore();
+    c.beginPath();c.arc(cx,cy,radius,0,Math.PI*2);c.strokeStyle=ink+'ce';c.lineWidth=1;c.stroke();
     const boxes=[];
     c.textAlign='center';c.textBaseline='middle';
     c.font='450 '+(w<550?11:13)+'px '+getComputedStyle(root).fontFamily;
@@ -2243,14 +2342,14 @@ const earth=(()=>{
       boxes.push({x,y,half});c.strokeText(s,x,y);c.fillText(s,x,y);
     }
     if(selected)label(selected);
-    for(const country of countries)if(country!==selected&&country.rank<=Math.min(7,1+zoom))label(country);
+    if(zoom>=1.4)for(const country of countries)if(country!==selected&&country.rank<=Math.min(7,1+zoom))label(country);
     put($('#map-zoom'),zoom.toFixed(1)+'×');
     put($('#map-location'),selected?selected.region:Math.abs(lat).toFixed(1)+'°'+(lat<0?'S':'N')+'  ·  '+Math.abs(lon).toFixed(1)+'°'+(lon<0?'W':'E'));
     loader.hidden=true;
   }
   function choose(item,focus){
     selected=item||null;select.value=item?.name||'';
-    if(focus&&item){[lon,lat]=item.center;zoom=Math.max(zoom,3)}
+    if(focus&&item){[aimLon,aimLat]=item.center;aimZoom=Math.max(aimZoom,3)}
     request();
   }
   select.onchange=()=>choose(countries?.find(item=>item.name===select.value),true);
@@ -2262,12 +2361,13 @@ const earth=(()=>{
     choose(countries.find(item=>d3.geoContains(item.shape,point)),false);
   }
   function pan(dx,dy){
-    lon=norm(lon-dx*62/radius);lat=clamp(lat+dy*62/radius,-89.9,89.9);request(true);
+    const degrees=(78+14/zoom)/radius;
+    aimLon=norm(aimLon-dx*degrees);aimLat=clamp(aimLat+dy*degrees,-89.9,89.9);request(true);
   }
-  function magnify(factor){const next=clamp(zoom*factor,1,18);if(zoom!==next){zoom=next;request(true)}}
+  function magnify(factor){const next=clamp(aimZoom*factor,1,18);if(aimZoom!==next){aimZoom=next;request(true)}}
   $('#map-in').onclick=()=>magnify(1.45);
   $('#map-out').onclick=()=>magnify(1/1.45);
-  $('#map-home').onclick=()=>{lon=103;lat=21;zoom=1;choose(null)};
+  $('#map-home').onclick=()=>{aimLon=103;aimLat=21;aimZoom=1;choose(null)};
   canvas.onwheel=e=>{e.preventDefault();magnify(Math.exp(clamp(-e.deltaY*.002,-.35,.35)))};
   canvas.onpointerdown=e=>{
     if(e.button!==0)return;
@@ -2317,7 +2417,7 @@ const earth=(()=>{
       previous={mode,held:[left,right],x,y,d,time:now};
       hint();return true;
     }
-    const mix=1-Math.exp(-(now-p.time)/65);
+    const mix=1-Math.exp(-(now-p.time)/(mode==='zoom'?65:38));
     p.time=now;
     if(mode==='zoom'){
       if(Math.abs(d-p.d)>.009){
@@ -2326,8 +2426,10 @@ const earth=(()=>{
       }
     }else if(mode!=='idle'){
       const dx=x-p.x,dy=y-p.y;
-      if(Math.hypot(dx,dy)>.008){
-        pan(dx*mix*canvas.clientWidth*1.6,dy*mix*canvas.clientHeight*1.6);
+      const distance=Math.hypot(dx,dy);
+      if(distance>.005){
+        const travel=1.6+clamp((distance-.005)*42,0,1);
+        pan(dx*mix*canvas.clientWidth*travel,dy*mix*canvas.clientHeight*travel);
         p.x+=dx*mix;p.y+=dy*mix;lastInput=Date.now();
       }
     }
@@ -2543,7 +2645,7 @@ const handControl=(()=>{
       const files={wasmLoaderPath,wasmBinaryPath};
       return await library.HandLandmarker.createFromOptions(files,{
         baseOptions:{modelAssetBuffer,delegate:'CPU'},
-        runningMode:'VIDEO',numHands:1,minHandDetectionConfidence:.62,minHandPresenceConfidence:.6,minTrackingConfidence:.6
+        runningMode:'VIDEO',numHands:1,minHandDetectionConfidence:.76,minHandPresenceConfidence:.72,minTrackingConfidence:.68
       });
     }finally{urls.forEach(url=>URL.revokeObjectURL(url))}
   }
@@ -2557,6 +2659,143 @@ const handControl=(()=>{
     cursor.hidden=true;off.classList.remove('tracked');
   }
   const shortcut=$('#hand-start');
+  const scan=$('#palm-scan'),outlines=all('.scan-hand'),meter=$('.scan-meter div');
+  let scanSince=null,scanLast=0,scanTimer,palmHold=null;
+  function endScan(){
+    clearTimeout(scanTimer);
+    if(scan.open)scan.close();
+    resetRedHold();
+  }
+  $('#scan-stop').onclick=()=>stop();
+  $('#scan-skip').onclick=endScan;
+  scan.oncancel=e=>{e.preventDefault();stop()};
+  scan.onclick=null;
+  function beginScan(){
+    scanSince=null;scanLast=0;
+    scan.classList.remove('complete');
+    scan.classList.toggle('still',motionPref.matches||!state.prefs.moving);
+    for(const el of outlines)el.classList.remove('found');
+    meter.style.transform='scaleX(0)';
+    put($('#scan-title'),'Show both hands');
+    put($('#scan-status'),'Starting camera…');
+    put($('#scan-count'),'0 / 2 HANDS');
+    show(scan);
+  }
+  function readScan(hands,now){
+    if(scan.classList.contains('complete'))return;
+    const count=hands.length;
+    const side=count===1&&hands[0][9].x<.5?1:0;
+    outlines.forEach((el,i)=>el.classList.toggle('found',count===2||count===1&&i===side));
+    put($('#scan-count'),count+' / 2 HANDS');
+    put($('#scan-status'),count===2?'Hold both hands steady':count?'Bring your other hand into view':'Raise both hands in front of the camera');
+    if(count!==2||now-scanLast>350)scanSince=null;
+    scanLast=now;
+    if(count===2)scanSince??=now;
+    const fraction=count===2?Math.min(1,(now-scanSince)/750):0;
+    meter.style.transform='scaleX('+fraction+')';
+    if(fraction===1){
+      scan.classList.add('complete');
+      put($('#scan-title'),'Scan complete');
+      put($('#scan-status'),'Pinch to click · Hold to drag');
+      scanTimer=setTimeout(endScan,650);
+    }
+  }
+  // Measure extension relative to palm size so the gesture works at different distances.
+  function resetRedHold(){
+    palmHold=null;
+    cursor.classList.remove('red-ready');
+  }
+  // Require consistent palm geometry across frames before a new hand can interact.
+  let tracks=[];
+  function confirmedHands(detections,now,aspect){
+    const available=tracks.filter(t=>now-t.time<220);
+    const next=[],hands=[];
+    const distance=(a,b)=>Math.hypot((a.x-b.x)*aspect,a.y-b.y);
+    for(const points of detections){
+      if(points.length!==21||points.some(p=>!Number.isFinite(p.x)||!Number.isFinite(p.y)))continue;
+      const width=distance(points[5],points[17]),length=distance(points[0],points[9]);
+      const size=Math.max(width,.78*length);
+      if(size<.034||width<.25*length||length<.44*width)continue;
+      const center=points[9];
+      if(center.x<0||center.x>1||center.y<0||center.y>1)continue;
+      const fingers=[5,9,13,17].filter(i=>{
+        const span=distance(points[i],points[i+1])+distance(points[i+1],points[i+2])+distance(points[i+2],points[i+3]);
+        return span>size*.18&&span<size*2.6;
+      });
+      if(fingers.length<3||next.some(t=>distance(center,t.center)<size*.22))continue;
+      let match=-1,best=size*1.25;
+      available.forEach((t,i)=>{
+        const d=distance(t.center,center);
+        if(d<best&&Math.abs(Math.log(size/t.size))<.65){match=i;best=d}
+      });
+      const prior=match<0?null:available.splice(match,1)[0];
+      const hits=(prior?.hits||0)+1;
+      next.push({center,size,time:now,hits});
+      if(hits>=3)hands.push(points);
+    }
+    tracks=next.concat(available).slice(0,4);
+    return hands;
+  }
+  function redGesture(hands,now,aspect){
+    if(gameMode||(press&&!palmHold?.ready)){
+      resetRedHold();return false;
+    }
+    if(palmHold&&now-palmHold.last>(palmHold.ready?1250:400))resetRedHold();
+    // Ignore brief losses of the landmarks when fingers overlap.
+    if(!hands.length){if(!palmHold?.ready)resetRedHold();return false}
+    if(hands.length!==1){resetRedHold();return false}
+    const p=hands[0],dist=(a,b)=>Math.hypot((a.x-b.x)*aspect,a.y-b.y);
+    const size=Math.max(dist(p[5],p[17]),dist(p[0],p[9])*.78);
+    const center={x:(p[0].x+p[9].x)/2,y:(p[0].y+p[9].y)/2};
+    if(size<.034)return false;
+    const reach=[8,12,16,20].map(i=>(dist(p[i],p[0])-dist(p[i-2],p[0]))/size);
+    const gap=dist(p[4],p[8])/size;
+    const open=reach.every(x=>x>.13)&&gap>.62&&dist(p[4],p[9])>size*.58;
+    if(!open&&!palmHold?.ready){resetRedHold();return false}
+    if(palmHold&&!palmHold.ready&&(
+      dist(center,palmHold.center)>size*.16||dist(p[12],palmHold.tip)>size*.32||
+      Math.abs(size/palmHold.size-1)>.18))resetRedHold();
+    if(palmHold?.ready&&open&&dist(center,palmHold.center)>size*1.25)resetRedHold();
+    if(open&&press){resetRedHold();return false}
+    if(open){
+      palmHold??={start:now,center,size,tip:p[12]};
+      palmHold.last=now;
+      palmHold.closing=palmHold.fist=null;
+      if(now-palmHold.start>=3000&&!palmHold.ready){
+        palmHold.ready=true;
+        cursor.classList.add('red-ready');
+      }
+      return false;
+    }
+    if(!palmHold?.ready)return false;
+    palmHold.last=now;
+    palmHold.closing??=now;
+    if(now-palmHold.closing>2200){resetRedHold();return false}
+    // Compare fingertips to the palm as well as the wrist. During a fist
+    // individual knuckles and the thumb can be hidden behind other fingers.
+    const folded=reach.filter((extension,i)=>extension<.14||
+      dist(p[8+4*i],center)<size*.82).length;
+    if(folded<2){
+      palmHold.fist=null;
+      // A normal pinch still passes through. Keep the armed state until
+      // the hand reopens or enough fingers curl to cancel the pending click.
+      return false;
+    }
+    if(pos||press)clearHand();
+    drawHand(p);
+    const fist=folded>=3&&(folded===4||dist(p[4],center)<size*1.12);
+    if(fist){
+      palmHold.fist??=now;
+      if(now-palmHold.fist>=60){
+        resetRedHold();
+        const on=!document.documentElement.classList.contains('red');
+        setRed(on);
+        try{sessionStorage.setItem('orbit.red',on?'on':'off')}catch{}
+        cue(on?'open':'close');put(info,on?'Red Mode on':'Red Mode off');
+      }
+    }else palmHold.fist=null;
+    return true;
+  }
   const cameraIdle=180000;
   let idleTimer;
   function checkIdle(){
@@ -2567,6 +2806,7 @@ const handControl=(()=>{
     notify('Camera off after 3 minutes of inactivity');
   }
   function stop(message=idle){
+    tracks=[];endScan();
     earth.pair([],0,1);clearTimeout(idleTimer);shortcut.hidden=false;
     if(enabled&&message!==idle&&!$('#settings').open)notify(message);
     generation++;enabled=false;pendingWorker?.();pendingWorker=null;
@@ -2939,15 +3179,21 @@ function handFilter(){
     // Integrate hand motion, not the absolute position times gain. Changes
     // in apparent hand size alone must never move a stationary cursor.
     const target=clamp(.18/palm,1,3.5);
-    if(!reach||now-reach.time>180)reach={u,v,x:u,y:v,gain:target,time:now};
-    const r=reach;
-    const gain=r.gain+(target-r.gain)*(1-Math.exp(-(now-r.time)/260));
-    const axis=(value,previous,out)=>{
-      const next=out+(value-previous)*gain;
-      return clamp(next,0,1);
-    };
-    const x=axis(u,r.u,r.x),y=axis(v,r.v,r.y);
-    reach={u,v,x,y,gain,time:now};
+    if(!reach||now-reach.time>180){
+      reach={u,v,x:clamp(u,0,1),y:clamp(v,0,1),gain:target,time:now};
+    }
+    const r=reach,dt=clamp(now-r.time,8,100);
+    const gain=r.gain+(target-r.gain)*(1-Math.exp(-dt/260));
+    // Filter before amplification. Small corrections retain fine control,
+    // while a deliberate sweep covers the display with less arm movement.
+    const dx=u-r.u,dy=v-r.v;
+    const speed=Math.hypot(dx,dy)*gain*1000/dt;
+    const sweep=clamp((speed-.23)/.95,0,1);
+    const ease=sweep*sweep*(3-2*sweep);
+    const follow=1-Math.exp(-dt/(65-55*ease));
+    const travel=follow*gain*(1+1.12*ease)*((state.prefs.handDps??100)/100);
+    const x=clamp(r.x+dx*travel,0,1),y=clamp(r.y+dy*travel,0,1);
+    reach={u:r.u+dx*follow,v:r.v+dy*follow,x,y,gain,time:now};
     return {x,y,gain};
   }
   function reset(){
@@ -2988,10 +3234,13 @@ function handFilter(){
   const links=[[0,1,2,3,4],[0,5,6,7,8],[5,9,10,11,12],[9,13,14,15,16],[13,17,18,19,20],[17,0]];
   function showMonitor(on){
     document.body.classList.toggle('hand-strip',on);
-    monitor.hidden=!on;viewButton.hidden=on;viewButton.setAttribute('aria-pressed',String(on));
+    monitor.hidden=!on;
+    viewButton.setAttribute('aria-pressed',String(on));
+    viewButton.setAttribute('aria-label',on?'Close hand view':'Hand view');
+    viewButton.dataset.tip=viewButton.getAttribute('aria-label');
   }
   viewButton.onclick=()=>showMonitor(monitor.hidden);
-  monitor.querySelector('button').onclick=()=>showMonitor(false);
+
   const liveView=$('#live-gestures canvas');
   function drawLive(hands,aspect){
     const w=liveView.clientWidth,h=liveView.clientHeight;
@@ -3219,7 +3468,7 @@ function handFilter(){
     const panel=panelAt(pos.x,pos.y);
     placeCursor(panel);
     cursor.classList.toggle('back-hint',!!panel&&outside(panel,pos.x,pos.y)&&!flight);
-    cursor.classList.toggle('flip-hint',pos.x>innerWidth-100);
+    cursor.classList.toggle('flip-hint',pos.x>innerWidth-(palmHold?.ready ? 220 : 100));
     cursor.style.transform='translate3d('+(pos.x-14)+'px,'+(pos.y-14)+'px,0) scale('+reachScale+')';
     cursor.classList.toggle('closed',closed);
     cursor.classList.toggle('grabbing',dragging);
@@ -3276,7 +3525,7 @@ function handFilter(){
       if(!holding){holding=now;candidate=hover}
       else if(now-holding>=24)begin(now);
     }else{holding=opened=0;candidate=null}
-    put(info,closed?'Holding · Release to click':'Tracking · Pinch to click · Shift + H to stop');
+    put(info,palmHold?.ready?'Make a fist to toggle Red Mode':closed?'Holding · Release to click':'Tracking · Pinch to click · Shift + H to stop');
   }
 
   async function start(){
@@ -3284,6 +3533,7 @@ function handFilter(){
       put(info,'Open this file in a recent Chrome or Edge browser with camera access.');return;
     }
     const id=++generation;
+    if(state.prefs.scanHands!==false)beginScan();
     shortcut.hidden=true;lastInput=Date.now();
     idleTimer=setTimeout(checkIdle,cameraIdle);
     enabled=true;bar.hidden=off.hidden=false;put(toggle,'Stop');toggle.setAttribute('aria-pressed','true');
@@ -3300,10 +3550,11 @@ function handFilter(){
       const model=await openTracker();
       if(id!==generation){model.close();return}
       tracker=model;
+      if(scan.open)put($('#scan-status'),'Raise both hands in front of the camera');
       let last=0,time=-1,videoFrame=-1,busy=false,count=1;
       async function detect(now){
         busy=true;
-        const mode=gameMode,needed=isDual()||earth.active()?2:1;
+        const mode=gameMode,needed=scan.open||isDual()||earth.active()?2:1;
         try{
           if(!model.capture&&needed!==count){
             await model.setOptions({numHands:needed});count=needed;
@@ -3311,8 +3562,10 @@ function handFilter(){
           }
           const detected=model.capture?await model.capture(now,needed):model.detectForVideo(video,now).landmarks;
           if(id!==generation||mode!==gameMode)return;
-          const hands=detected;
           const stamp=performance.now();
+          const hands=confirmedHands(detected,stamp,video.videoWidth/video.videoHeight);
+          if(scan.open){readScan(hands,stamp);return}
+          if(redGesture(hands,stamp,video.videoWidth/video.videoHeight))return;
           if(earth.pair(hands,stamp,video.videoWidth/video.videoHeight)){
             if(pos)clearHand();
             drawHand(hands[0],hands[1]);
@@ -3357,7 +3610,25 @@ orbitObserver.observe(stage);
 orbitObserver.observe($('#music-view'));
 graduations();settle(Date.now());settings();route();save();
 syncVisibility();
+const releaseNotes=$('#release-notes'),releaseKey='orbit.release.1.2';
+let releaseTimer;
+function showReleaseOnce(){
+  if(document.hidden||starting||$('dialog[open]'))return;
+  try{if(localStorage.getItem(releaseKey))return}catch{}
+  releaseNotes.classList.add('automatic');
+  show(releaseNotes);
+  releaseTimer=setTimeout(()=>releaseNotes.close(),5000);
+  try{localStorage.setItem(releaseKey,'seen')}catch{}
+}
+releaseNotes.addEventListener('close',()=>{
+  clearTimeout(releaseTimer);
+  releaseNotes.classList.remove('automatic');
+});
+$('#release-open').onclick=()=>show(releaseNotes);
 startClock();
+if(document.hidden){
+  document.addEventListener('visibilitychange',showReleaseOnce,{once:true});
+}else if(!starting)showReleaseOnce();
 // A forecast is independent of the checklist, including its storage and refresh cycle.
 {
   const bar=$('#weather'),panel=$('#forecast'),results=$('#cities'),message=$('#city-message');
@@ -3495,13 +3766,15 @@ startClock();
       latitude,longitude,timezone:'auto',forecast_days:7,current:'temperature_2m,weather_code,is_day',
       hourly:'temperature_2m,weather_code,is_day',daily:'weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max'
     });
-    if(d.time.length!==7||!Number.isFinite(c.temperature_2m))throw Error('Invalid forecast');
+    if(d.time.length!==7||!Number.isFinite(c.temperature_2m)||!Number.isFinite(c.weather_code)||
+       !d.time.every((date,i)=>Number.isFinite(Date.parse(date))&&Number.isFinite(d.weather_code[i])&&
+       Number.isFinite(d.temperature_2m_max[i])&&Number.isFinite(d.temperature_2m_min[i])))throw Error('Invalid forecast');
     const periods=['09','14','19'].map(hour=>{
       const n=h.time.indexOf(d.time[0]+'T'+hour+':00');
-      if(!Number.isFinite(h.temperature_2m[n]))throw Error('Missing period');
+      if(!Number.isFinite(h.temperature_2m[n])||!Number.isFinite(h.weather_code[n]))throw Error('Missing period');
       return reading(h.temperature_2m[n],h.weather_code[n],h.is_day[n]);
     });
-    const days=d.time.map((date,i)=>({date,code:d.weather_code[i],high:Math.round(d.temperature_2m_max[i]),low:Math.round(d.temperature_2m_min[i]),rain:d.precipitation_probability_max[i]}));
+    const days=d.time.map((date,i)=>({date,code:d.weather_code[i],high:Math.round(d.temperature_2m_max[i]),low:Math.round(d.temperature_2m_min[i]),rain:d.precipitation_probability_max?.[i]}));
     return {current:reading(c.temperature_2m,c.weather_code,c.is_day),periods,days,time:c.time.slice(11,16)};
   }
   function displayWeather(status){
@@ -3522,7 +3795,8 @@ startClock();
       else value.textContent='—';
       const label=el('small','',text);label.dataset.hour=['09','14','19'][i];cell.append(label,value);periods.append(cell);
     });
-    const days=report?.days||Array.from({length:7},(_,i)=>({date:stamp(Date.now()+i*86400000)}));
+    const today=new Date();
+    const days=report?.days||Array.from({length:7},(_,i)=>({date:stamp(new Date(today.getFullYear(),today.getMonth(),today.getDate()+i))}));
     const min=Math.min(...days.map(d=>d.low)),max=Math.max(...days.map(d=>d.high));
     for(const [i,d] of days.entries()){
       const row=el('div','forecast-day'),date=new Date(d.date+'T12:00:00');
@@ -3604,7 +3878,9 @@ startClock();
   window.addEventListener('online',()=>refreshWeather());
   try{
     const cache=JSON.parse(localStorage.getItem(storageKey));
-    if(cache?.place&&cache.report?.days?.length===7){
+    if(cache?.place&&Array.isArray(cache.report?.days)&&cache.report.days.length===7&&
+       cache.report.days.every(d=>Number.isFinite(d?.high)&&Number.isFinite(d.low)&&Number.isFinite(d.code))&&
+       cache.report.current?.temp&&cache.report.periods?.length===3){
       place=cache.place;
       if(cache.report.days[0].date===localDay()){report=cache.report;updated=cache.updated;displayWeather()}
     }
