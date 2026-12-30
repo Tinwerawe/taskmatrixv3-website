@@ -235,7 +235,11 @@ function warmAudio(){
   loadClip('ending',2);
   loadClip('drag',2);
 }
-requestAnimationFrame(()=>setTimeout(warmAudio,0));
+// A restored timer requests its samples immediately via syncSound.
+window.addEventListener('load',()=>{
+  if('requestIdleCallback' in window)requestIdleCallback(warmAudio,{timeout:2500});
+  else setTimeout(warmAudio,500);
+},{once:true});
 function unpackClip(raw){
   const data=new Float32Array(raw.length);
   for(let i=0;i<data.length;i++)data[i]=raw[i]/32768;
@@ -245,8 +249,17 @@ function unpackClip(raw){
 const uiClips=new Map(),uiVoices=new Map();
 function prepareUIClip(name,ctx){
   if(uiClips.has(name))return uiClips.get(name);
-  const bytes=Uint8Array.from(atob($('#ui-'+name).textContent),ch=>ch.charCodeAt(0));
-  const pending=ctx.decodeAudioData(bytes.buffer).then(buffer=>{
+  const pending=(async()=>{
+    const embedded=$('#ui-'+name);
+    if(embedded){
+      const raw=atob(embedded.textContent),bytes=new Uint8Array(raw.length);
+      for(let i=0;i<raw.length;i++)bytes[i]=raw.charCodeAt(i);
+      return bytes.buffer;
+    }
+    const res=await fetch('ui-'+name+'.mp3');
+    if(!res.ok)throw Error('Unavailable audio');
+    return res.arrayBuffer();
+  })().then(bytes=>ctx.decodeAudioData(bytes)).then(buffer=>{
     // Skip the silent lead-in without changing pitch or cutting the reverb tail.
     const left=buffer.getChannelData(0),right=buffer.getChannelData(buffer.numberOfChannels-1);
     let i=0;
@@ -260,7 +273,10 @@ try{
   const Decoder=window.OfflineAudioContext||window.webkitOfflineAudioContext;
   if(Decoder){
     const decoder=new Decoder(2,1,44100);
-    for(const name of ['click','task-zoom'])prepareUIClip(name,decoder);
+    prepareUIClip('click',decoder);
+    window.addEventListener('load',()=>{
+      if(state.prefs.sounds)prepareUIClip('red-on',decoder);
+    },{once:true});
   }
 }catch{/* Fall back to decoding in the playback context on first use. */}
 let audioContext;
@@ -1542,6 +1558,7 @@ $('#map-back').onclick=()=>{location.hash=mapReturn};
 function showPreview(target){
   if(taskPreview.open||view==='map')return;
   previewTarget=target;
+  if(audioContext&&state.prefs.sounds)prepareUIClip('task-zoom',audioContext);
   const map=target==='map';
   taskPreview.classList.remove('opening');
   taskPreview.classList.toggle('map-entry',map);
@@ -1926,6 +1943,7 @@ const ringTimer=(()=>{
     reset();syncSound(true);
   }
   track.onpointerenter=e=>{
+    if(state.prefs.sounds)warmAudio();
     if(deadline||setting||e.pointerType!=='mouse')return;
     bounds=core.getBoundingClientRect();hint=true;pick(e);paint(Date.now());
   };
@@ -2176,15 +2194,34 @@ const earth=(()=>{
     if(loading||countries)return;
     loading=true;loader.hidden=false;loader.lastElementChild.hidden=true;
     put(loader.firstElementChild,'Loading Earth');
-    const script=document.createElement('script');
-    script.src='earth.js?v=950203f73188';
-    script.onerror=()=>{
-      script.remove();loading=false;
-      put(loader.firstElementChild,'Map data unavailable');loader.lastElementChild.hidden=false;
-    };
-    script.onload=()=>{
+    const dataURL='globe-data.js?v=2299162b9982';
+    function script(src){
+      return new Promise((resolve,reject)=>{
+        const el=document.createElement('script');
+        el.src=src;el.onload=resolve;el.onerror=reject;
+        document.head.append(el);
+      });
+    }
+    const library=window.readGlobeShape?Promise.resolve():script('earth.js?v=9477db77328a');
+    async function geometry(){
+      if(window.Worker){
+        let worker;
+        try{
+          worker=new Worker(dataURL);
+          return await new Promise((resolve,reject)=>{
+            worker.onmessage=e=>e.data?resolve(e.data):reject();
+            worker.onerror=e=>{e.preventDefault();reject()};
+          });
+        }catch{/* Use the same geometry with cooperative scheduling. */}
+        finally{worker?.terminate()}
+      }
+      await library;
+      if(!window.prepareGlobe)await script(dataURL);
+      return prepareGlobe();
+    }
+    Promise.all([library,geometry()]).then(([,data])=>{
+      countries=window.earthData=data;
       loading=false;
-      countries=window.earthData;
       projection=d3.geoOrthographic().clipAngle(90).precision(.35);
       path=d3.geoPath(projection,c);
       grid=d3.geoGraticule().step([15,15])();
@@ -2193,26 +2230,12 @@ const earth=(()=>{
         fragment.append(new Option(item.name,item.name));
       }
       select.append(fragment);
-      for(const country of countries){
-        const polygons=country.shape.type==='Polygon'?[country.shape.coordinates]:country.shape.coordinates;
-        // Open line geometry avoids artificial borders along the clipping horizon.
-        const rings=polygons.flat();
-        country.fine=packLines(rings);
-        country.fast=packLines(rings.map(ring=>{
-          const out=[ring[0]];
-          for(let i=1;i<ring.length-1;i++){
-            const [x,y]=out[out.length-1],p=ring[i];
-            if(Math.abs(p[0]-x)+Math.abs(p[1]-y)>.18)out.push(p);
-          }
-          out.push(ring[0]);
-          return out.length<4?[]:out;
-        }).filter(line=>line.length));
-        country.markers=country.capitals.map(([name,x,y])=>({name,point:[x,y]}));
-      }
       if(taskPreview.open&&previewTarget==='map')preview();
       request();
-    };
-    document.head.append(script);
+    }).catch(()=>{
+      loading=false;countries=null;
+      put(loader.firstElementChild,'Map data unavailable');loader.lastElementChild.hidden=false;
+    });
   }
   // Render one small preview from the same borders without running a second animation loop.
   function preview(){
@@ -2233,7 +2256,7 @@ const earth=(()=>{
   function sync(){
     cancelAnimationFrame(frame);frame=0;clearTimeout(settle);settle=0;
     touches.clear();grab=previous=null;two=false;
-    if(!visible()){canvas.width=canvas.height=1;glass=null;glassKey='';return}
+    if(!visible()){canvas.width=canvas.height=1;glass=null;glassKey=lastMapPaint='';return}
     hint();
     if(countries)request();
     else requestAnimationFrame(()=>{if(visible())load()});
@@ -2319,40 +2342,15 @@ const earth=(()=>{
   }
   // Rotate cached unit vectors while moving. Keep the full geographic
   // projection for picking, labels and the final stationary image.
-  function packLines(rings){
-    const vertices=new Float32Array(rings.reduce((n,line)=>n+line.length+1,0)*3);
-    let k=0;
-    for(const line of rings){
-      for(const point of line){
-        const a=point[0]*Math.PI/180,b=point[1]*Math.PI/180,r=Math.cos(b);
-        vertices[k++]=r*Math.cos(a);vertices[k++]=r*Math.sin(a);vertices[k++]=Math.sin(b);
-      }
-      vertices[k]=NaN;k+=3;
-    }
-    // A bounding sphere per block lets close-ups skip whole coastlines.
-    const blocks=[];
-    for(let i=0;i<vertices.length;i+=288){
-      const end=Math.min(vertices.length,i+288);
-      let j=i;
-      while(j<end&&Number.isNaN(vertices[j]))j+=3;
-      if(j===end)continue;
-      const x=vertices[j],y=vertices[j+1],z=vertices[j+2];
-      let reach=0;
-      for(j=Math.max(0,i-3);j<Math.min(vertices.length,end+3);j+=3){
-        if(Number.isNaN(vertices[j]))continue;
-        reach=Math.max(reach,(vertices[j]-x)**2+(vertices[j+1]-y)**2+(vertices[j+2]-z)**2);
-      }
-      blocks.push({x,y,z,reach:Math.sqrt(reach),start:i,end});
-    }
-    return {vertices,blocks};
-  }
   function borders(w,h,fast,highlight=false,ctx=c,ox=cx,oy=cy,size=radius){
     const a=lon*Math.PI/180,b=lat*Math.PI/180;
     const ca=Math.cos(a),sa=Math.sin(a),cb=Math.cos(b),sb=Math.sin(b);
     const halfW=w/(2*size),halfH=h/(2*size);
+    // Skip subpixel segments at the current projection, retaining endpoints and limb crossings.
+    const tolerance=fast?1.15:.55;
     for(const country of highlight?[selected]:countries){
       const {vertices:v,blocks}=fast&&(ctx!==c||zoom<4)&&!highlight?country.fast:country.fine;
-      let px,py,pz=NaN,pen=false;
+      let px,py,pz=NaN,pen=false,lastX,lastY;
       for(const block of blocks){
         const {x:bx,y:by,z:bz,reach,start,end}=block;
         const f=bx*ca+by*sa;
@@ -2370,11 +2368,13 @@ const earth=(()=>{
             if(depth<0||pz<0){
               const f=pz/(pz-depth);
               const ex=px+(x-px)*f,ey=py+(y-py)*f;
-              if(pz<0){ctx.moveTo(ex,ey);ctx.lineTo(x,y)}
+              if(pz<0){ctx.moveTo(ex,ey);ctx.lineTo(x,y);lastX=x;lastY=y}
               else{if(!pen)ctx.moveTo(px,py);ctx.lineTo(ex,ey)}
             }else{
-              if(!pen)ctx.moveTo(px,py);
-              ctx.lineTo(x,y);
+              if(!pen){ctx.moveTo(px,py);lastX=px;lastY=py}
+              if(Math.abs(x-lastX)+Math.abs(y-lastY)>=tolerance||Number.isNaN(v[i+3])){
+                ctx.lineTo(x,y);lastX=x;lastY=y;
+              }
             }
             pen=depth>=0;
           }else pen=false;
@@ -2383,10 +2383,14 @@ const earth=(()=>{
       }
     }
   }
+  let lastMapPaint='';
   function draw(fast){
     const w=canvas.clientWidth,h=canvas.clientHeight;
     if(!w||!h)return;
     const ratio=Math.min(devicePixelRatio,1.75,Math.sqrt(3300000/(w*h)));
+    const key=[w,h,ratio,lon,lat,zoom,selected?.name,fast,document.documentElement.classList.contains('red')].join(':');
+    if(lastMapPaint===key)return;
+    lastMapPaint=key;
     if(canvas.width!==Math.round(w*ratio)||canvas.height!==Math.round(h*ratio)){
       canvas.width=Math.round(w*ratio);canvas.height=Math.round(h*ratio);
     }
@@ -2493,7 +2497,13 @@ const earth=(()=>{
     const point=projection.invert([x,y]);
     // Prefer the selected capital when tapping its marker on a tiny island.
     if(selected?.markers.some(m=>d3.geoDistance(m.point,point)*radius<6))return;
-    choose(countries.find(item=>d3.geoContains(item.shape,point)),false);
+    choose(countries.find(item=>{
+      const [[west,south],[east,north]]=item.bounds;
+      if(point[1]<south||point[1]>north)return false;
+      if(west<=east?point[0]<west||point[0]>east:point[0]<west&&point[0]>east)return false;
+      item.shape??=readGlobeShape(item);
+      return d3.geoContains(item.shape,point);
+    }),false);
   }
   function pan(dx,dy){
     const degrees=(78+14/zoom)/radius;
@@ -3749,7 +3759,10 @@ function handFilter(){
       put(info,'Open this file in a recent Chrome or Edge browser with camera access.');return;
     }
     const id=++generation;
-    if(state.prefs.scanHands!==false)beginScan();
+    if(state.prefs.scanHands!==false){
+      if(audioContext&&state.prefs.sounds)prepareUIClip('hand-scan',audioContext);
+      beginScan();
+    }
     shortcut.hidden=true;lastInput=Date.now();
     idleTimer=setTimeout(checkIdle,cameraIdle);
     enabled=true;bar.hidden=off.hidden=false;put(toggle,'Stop');toggle.setAttribute('aria-pressed','true');
