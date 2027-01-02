@@ -3068,25 +3068,15 @@ const handControl=(()=>{
       pendingWorker=cancel;
       worker.postMessage({assets:trackingAssets(),count});
       try{await ready}finally{if(pendingWorker===cancel)pendingWorker=null}
-      let direct=typeof VideoFrame==='function';
       return {
         close:cancel,
         async capture(time,count){
-          let image;
-          if(direct){
-            try{image=new VideoFrame(video)}catch{direct=false}
-          }
-          if(!direct)image=await createImageBitmap(video);
+          const image=await createImageBitmap(video);
           if(tracker!==this){image.close();return []}
           return new Promise((resolve,reject)=>{
             fail=reject;
             worker.onmessage=({data})=>data.error?reject(Error(data.error)):resolve(data.hands);
             worker.postMessage({image,time,count},[image]);
-          }).catch(error=>{
-            if(!direct||tracker!==this)throw error;
-            // Older graphics backends can require ImageBitmap input.
-            direct=false;
-            return this.capture(time+.001,count);
           });
         }
       };
@@ -3412,7 +3402,7 @@ function handFilter(){
     const speed=Math.hypot(dx,dy)*gain*1000/dt;
     const sweep=clamp((speed-.23)/.95,0,1);
     const ease=sweep*sweep*(3-2*sweep);
-    const follow=1-Math.exp(-dt/(34-25*ease));
+    const follow=1-Math.exp(-dt/(42-33*ease));
     const travel=follow*gain*(1+1.12*ease)*((state.prefs.handDps??100)/100);
     const x=clamp(r.x+dx*travel,0,1),y=clamp(r.y+dy*travel,0,1);
     reach={u:r.u+dx*follow,v:r.v+dy*follow,x,y,gain,time:now};
@@ -3445,8 +3435,8 @@ function handFilter(){
     // Strong damping at rest, low latency during a sweep or a deliberate correction.
     const motion=Math.max(0,speed-.075)+Math.max(0,error-4)*.025;
     // Let a small correction settle without a long, slow drift into the target.
-    const correction=clamp((error-1.15)/2.1,0,1);
-    const gain=1-Math.exp(-dt*(.0038+correction*.036+Math.min(.14,motion*.15)));
+    const correction=clamp((error-1.35)/2.5,0,1);
+    const gain=1-Math.exp(-dt*(.0038+correction*.027+Math.min(.14,motion*.15)));
     anchor.x+=(x-anchor.x)*gain;anchor.y+=(y-anchor.y)*gain;
     width+=(palm-width)*(1-Math.exp(-dt/130));
     // Bridge camera frames only during deliberate travel. Limit the lead near a stop.
@@ -3574,15 +3564,13 @@ function handFilter(){
   }
   function drawHand(points,second){
     const aspect=video.videoWidth/video.videoHeight;
-    const monitorVisible=!monitor.hidden&&!taskPreview.open&&view!=='map';
-    if(!monitorVisible&&!gameMode&&!$('#settings').open)return;
-    if(monitorVisible&&monitor.dataset.aspect!==String(aspect)){
+    if(!monitor.hidden&&monitor.dataset.aspect!==String(aspect)){
       monitor.dataset.aspect=aspect;
       monitor.querySelector('.hand-lens').style.aspectRatio=String(aspect);
     }
     if(gameMode)drawLive([points,second].filter(Boolean),aspect);
     for(const canvas of [mini,screen]){
-      if(canvas===mini?!$('#settings').open:!monitorVisible)continue;
+      if(canvas===mini?!$('#settings').open:monitor.hidden)continue;
       const ratio=Math.min(devicePixelRatio,2);
       const w=Math.round(canvas.clientWidth*ratio),h=Math.round(canvas.clientHeight*ratio);
       if(!w||!h)continue;
@@ -3626,7 +3614,7 @@ function handFilter(){
         c.beginPath();c.arc(...xy(i),ratio*(tip?3.6:1.8),0,Math.PI*2);c.fill();c.stroke();
       });
     }
-    if(monitorVisible){
+    if(!monitor.hidden){
       monitor.classList.toggle('locked',!!points);
       put(monitor.querySelector('p'),second?'2 hands':!points?'Searching':closed?(dragging?'Holding':'Pinching'):'1 hand');
     }
@@ -3652,7 +3640,7 @@ function handFilter(){
       host.append(cursor);
       cursorHost=host;
     }
-    if(cursor.hidden)cursor.hidden=false;
+    cursor.hidden=false;
     if(cursor.showPopover&&!cursor.matches(':popover-open')){
       cursor.popover='manual';
       cursor.showPopover();
@@ -3772,7 +3760,7 @@ function handFilter(){
     if(t?.type==='range')adjustHold();
     closed=true;armed=false;holding=opened=0;lastInput=Date.now();
   }
-  let lastMotion,hitX,hitY,hitTime=-Infinity,cadence=34;
+  let lastMotion,hitX,hitY,hitTime=-Infinity;
   function moveCursor(now){
     const dt=clamp(now-prevFrame,1,48);prevFrame=now;
     if(!pos||!goal)return;
@@ -3783,12 +3771,11 @@ function handFilter(){
     if((!press&&!holding)||(dragging&&!opened&&!press.back)){
       const age=Math.max(0,now-lastSeen);
       const vx=goal.vx||0,vy=goal.vy||0;
-      // Interpolate across measured camera intervals, with a bounded lead.
-      const lead=press?0:Math.min(age+6,cadence*.92,22/Math.max(.01,Math.hypot(vx,vy)));
+      const lead=press?0:Math.min(age,22,12/Math.max(.01,Math.hypot(vx,vy)));
       const dx=clamp(goal.x+vx*lead,5,innerWidth-5)-pos.x;
       const dy=clamp(goal.y+vy*lead,5,innerHeight-5)-pos.y;
       const delta=Math.hypot(dx,dy);
-      const mix=1-Math.exp(-dt/clamp(14+cadence*.13-delta*.16,10,22));
+      const mix=1-Math.exp(-dt/clamp(20-delta*.25,12,20));
       if(delta>.65){pos.x+=dx*mix;pos.y+=dy*mix}
       if(!lastMotion||Math.hypot(pos.x-lastMotion.x,pos.y-lastMotion.y)>24){
         lastMotion={...pos};lastInput=Date.now();
@@ -3796,16 +3783,12 @@ function handFilter(){
     }
     if(gameMode==="catch")movePaddle(pos.x);
     // Read hit geometry before moving the cursor to avoid forcing a second layout.
+    const under=document.elementFromPoint(pos.x,pos.y);
+    const panel=under?.closest('dialog[open]');
     const check=!press&&(Math.hypot(pos.x-hitX,pos.y-hitY)>=1.5||now-hitTime>=65||hover&&!hover.isConnected);
-    let target;
-    if(check||cursor.hidden||cursorHost?.open===false){
-      const under=document.elementFromPoint(pos.x,pos.y);
-      const panel=under?.closest('dialog[open]');
-      if(check)target=hitAt(pos.x,pos.y,under);
-      const closeHint=!!panel&&outside(panel,pos.x,pos.y)&&!flight;
-      placeCursor(panel);
-      cursor.classList.toggle('back-hint',closeHint);
-    }
+    const target=check?hitAt(pos.x,pos.y,under):null;
+    placeCursor(panel);
+    cursor.classList.toggle('back-hint',!!panel&&outside(panel,pos.x,pos.y)&&!flight);
     cursor.classList.toggle('flip-hint',pos.x>innerWidth-(palmHold?.ready ? 220 : 100));
     cursor.style.transform='translate3d('+(pos.x-14)+'px,'+(pos.y-14)+'px,0) scale('+reachScale+')';
     cursor.classList.toggle('closed',closed);
@@ -3837,7 +3820,6 @@ function handFilter(){
     const x=5+reach.x*(innerWidth-10),y=5+reach.y*(innerHeight-10);
     const sample=filter.sample(x,y,palm,now,Math.hypot(innerWidth,innerHeight));
     if(!sample){holding=opened=0;return}
-    if(now>lastSeen&&now-lastSeen<110)cadence+=.24*(clamp(now-lastSeen,16,66)-cadence);
     lastSeen=now;
     goal=sample;
     if(!pos)pos={x,y};
@@ -3861,9 +3843,9 @@ function handFilter(){
     put(info,palmHold?.ready?'Make a fist to toggle Red Mode':closed?'Holding · Release to click':'Tracking · Pinch to click · Shift + H to stop');
   }
 
-  // The cursor needs one palm. Request both on scan, preview, globe or dual games.
+  // Keep the second hand available through the Today → preview transition.
   function handCount(){
-    return taskPreview.open||scan.open||!monitor.hidden||isDual()||earth.active()?2:1;
+    return taskPreview.open||scan.open||isDual()||earth.active()||(!gameMode&&view==='orbit')?2:1;
   }
   async function start(){
     if(!navigator.mediaDevices?.getUserMedia||!window.DecompressionStream){
@@ -3879,7 +3861,7 @@ function handFilter(){
     enabled=true;bar.hidden=off.hidden=false;put(toggle,'Stop');toggle.setAttribute('aria-pressed','true');
     put(info,'Allow camera access in your browser to begin.');
     try{
-      const camera=navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:'user',width:{ideal:640},height:{ideal:480},frameRate:{ideal:30,max:30}}});
+      const camera=navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:'user',width:{ideal:960},height:{ideal:720},frameRate:{ideal:30,max:30}}});
       let count=handCount();
       // Prepare the local model while camera permission and playback settle.
       const preparing=openTracker(count).then(model=>{
